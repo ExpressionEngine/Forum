@@ -569,16 +569,6 @@ class Forum_mcp extends CP_Controller
 
         $action = ($board->isNew()) ? 'create' : 'edit';
 
-        // Set moderator checkbox values
-        $_POST['forum_notify_moderators_topics'] = 'n';
-        $_POST['forum_notify_moderators_replies'] = 'n';
-
-        if (isset($_POST['notify_moderators']) && is_array($_POST['notify_moderators'])) {
-            $_POST['forum_notify_moderators_topics'] = (in_array('forum_notify_moderators_topics', $_POST['notify_moderators'])) ? 'y' : 'n';
-            $_POST['forum_notify_moderators_replies'] = (in_array('forum_notify_moderators_replies', $_POST['notify_moderators'])) ? 'y' : 'n';
-            unset($_POST['notify_moderators']);
-        }
-
         $board->set($_POST);
         $result = $board->validate();
 
@@ -602,6 +592,7 @@ class Forum_mcp extends CP_Controller
         $action = ($board->isNew()) ? 'create' : 'edit';
 
         // Check for empty checkboxes
+        $_POST['permissions'] = $_POST['permissions'] ?? array();
         $set_permissions = array_keys($_POST['permissions']);
 
         foreach (array_diff($this->forum_checkboxes, $set_permissions) as $permission) {
@@ -1630,7 +1621,7 @@ class Forum_mcp extends CP_Controller
             show_404();
         }
 
-        $result = $this->validateBoard($category);
+        $result = $this->validateCategory($category);
 
         if ($result instanceof ValidationResult) {
             $errors = $result;
@@ -1693,6 +1684,7 @@ class Forum_mcp extends CP_Controller
 
         $action = ($category->isNew()) ? 'create' : 'edit';
 
+        $this->setModeratorNotificationPost();
         $category->set($_POST);
         $result = $category->validate();
 
@@ -1829,6 +1821,7 @@ class Forum_mcp extends CP_Controller
 
         if (! empty($_POST)) {
             // Check for empty checkboxes
+            $_POST['permissions'] = $_POST['permissions'] ?? array();
             $set_permissions = array_keys($_POST['permissions']);
 
             foreach (array_diff(array('can_view_forum', 'can_view_hidden'), $set_permissions) as $permission) {
@@ -2032,7 +2025,7 @@ class Forum_mcp extends CP_Controller
             show_404();
         }
 
-        $result = $this->validateBoard($forum);
+        $result = $this->validateForum($forum);
 
         if ($result instanceof ValidationResult) {
             $errors = $result;
@@ -2095,6 +2088,7 @@ class Forum_mcp extends CP_Controller
 
         $action = ($forum->isNew()) ? 'create' : 'edit';
 
+        $this->setModeratorNotificationPost();
         $forum->set($_POST);
         $result = $forum->validate();
 
@@ -2385,6 +2379,18 @@ class Forum_mcp extends CP_Controller
         return $sections;
     }
 
+    /**
+     * Turns the "notify moderators" checkboxes into the forum's columns
+     */
+    private function setModeratorNotificationPost()
+    {
+        $checked = (isset($_POST['notify_moderators']) && is_array($_POST['notify_moderators'])) ? $_POST['notify_moderators'] : array();
+
+        $_POST['forum_notify_moderators_topics'] = in_array('forum_notify_moderators_topics', $checked) ? 'y' : 'n';
+        $_POST['forum_notify_moderators_replies'] = in_array('forum_notify_moderators_replies', $checked) ? 'y' : 'n';
+        unset($_POST['notify_moderators']);
+    }
+
     private function moderatorNotificationSettings($data)
     {
         $notify_moderators = array();
@@ -2413,6 +2419,7 @@ class Forum_mcp extends CP_Controller
 
         if (! empty($_POST)) {
             // Check for empty checkboxes
+            $_POST['permissions'] = $_POST['permissions'] ?? array();
             $set_permissions = array_keys($_POST['permissions']);
 
             foreach (array_diff($this->forum_checkboxes, $set_permissions) as $permission) {
@@ -3214,7 +3221,7 @@ class Forum_mcp extends CP_Controller
         $data = $_POST;
 
         $validator->defineRule('whenAdministratorTypeIs', function ($key, $value, $parameters, $rule) use ($data) {
-            return ($data['administrator_type'] == $parameters[0]) ? true : $rule->skip();
+            return (($data['administrator_type'] ?? '') == $parameters[0]) ? true : $rule->skip();
         });
 
         $validator->defineRule('validRole', function ($key, $value) use ($admin) {
@@ -3640,7 +3647,7 @@ class Forum_mcp extends CP_Controller
         );
 
         foreach ($keys as $key) {
-            $moderator->$key = in_array($key, $_POST['permissions']);
+            $moderator->$key = in_array($key, $_POST['permissions'] ?? array());
         }
 
         $validator = ee('Validation')->make(array(
@@ -3652,7 +3659,7 @@ class Forum_mcp extends CP_Controller
         $data = $_POST;
 
         $validator->defineRule('whenModeratorTypeIs', function ($key, $value, $parameters, $rule) use ($data) {
-            return ($data['moderator_type'] == $parameters[0]) ? true : $rule->skip();
+            return (($data['moderator_type'] ?? '') == $parameters[0]) ? true : $rule->skip();
         });
 
         $validator->defineRule('validRole', function ($key, $value) use ($moderator) {
@@ -3727,11 +3734,11 @@ class Forum_mcp extends CP_Controller
     {
         $moderator = ee('Model')->get('forum:Moderator', $id)->first();
 
-        $board_id = $moderator->board_id;
-
         if (! $moderator) {
             show_404();
         }
+
+        $board_id = $moderator->board_id;
 
         $name = $moderator->getModeratorName();
 
