@@ -15,11 +15,18 @@
 class Forum_Core extends Forum
 {
     /**
-     * Results of HTTP authentication for feeds, by the roles not allowed
+     * Results of HTTP authentication for feeds, by the roles allowed
      *
      * @var array
      */
     protected $feed_http_auth_cache = array();
+
+    /**
+     * Whether a member is a forum administrator through a role, by member ID
+     *
+     * @var array
+     */
+    protected $member_admin_cache = array();
 
     /**
      * Construct
@@ -698,17 +705,20 @@ class Forum_Core extends Forum
                 return ee('Permission')->isSuperAdmin();
             }
 
-            $member = ee('Model')->get('Member', $member_id)->with('PrimaryRole', 'Roles', 'RoleGroups')->all()->first();
-
-            if (! $member) {
+            // Super admins are already in admin_members, so only the board's
+            // administrator roles are left: no need to load the member without them
+            if (empty($this->admin_groups)) {
                 return false;
             }
 
-            $role_ids = $member->getAllRoles()->pluck('role_id');
+            if (! isset($this->member_admin_cache[$member_id])) {
+                $member = ee('Model')->get('Member', $member_id)->with('PrimaryRole', 'Roles', 'RoleGroups')->all()->first();
+                $role_ids = $member ? $member->getAllRoles()->pluck('role_id') : array();
 
-            $in_admin = array_intersect($role_ids, $this->admin_groups);
+                $this->member_admin_cache[$member_id] = (count(array_intersect($role_ids, $this->admin_groups)) > 0 || in_array(1, $role_ids));
+            }
 
-            return (! empty($in_admin) || in_array(1, $role_ids));
+            return $this->member_admin_cache[$member_id];
         }
 
         return false;
@@ -7057,14 +7067,6 @@ class Forum_Core extends Forum
 
         // Send the notifications
 
-        // The report form posts to the site index, so the link to the post
-        // is built from the board's settings
-        if (ee()->config->item('use_forum_url') == 'y') {
-            $forum_url = $this->fetch_pref('board_forum_url') . '/';
-        } else {
-            $forum_url = ee()->functions->create_url($this->fetch_pref('board_forum_trigger')) . '/';
-        }
-
         $swap = array(
             'forum_name' => $this->fetch_pref('board_label'),
             'reporter_name' => ee()->session->userdata['screen_name'],
@@ -7072,7 +7074,7 @@ class Forum_Core extends Forum
             'body' => ee('Security/XSS')->clean($body),
             'reasons' => $reason_text,
             'notes' => (ee()->input->post('notes')) ? ee('Security/XSS')->clean($_POST['notes']) : '',
-            'post_url' => reduce_double_slashes($forum_url . (($is_topic) ? 'viewthread' : 'viewreply') . "/{$post_id}/")
+            'post_url' => $this->forum_path('/' . (($is_topic) ? 'viewthread' : 'viewreply') . "/{$post_id}/")
         );
 
         $template = ee()->functions->fetch_email_template('forum_report_notification');

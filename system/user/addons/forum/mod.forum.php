@@ -746,20 +746,26 @@ class Forum
 
         $this->MBR = new Member();
 
-        $this->MBR->_set_properties(
-            array(
-                'trigger' => ee()->config->item('profile_trigger'),
-                'theme_class' => 'theme_member',
-                'in_forum' => true,
-                'is_admin' => true,
-                'basepath' => $this->forum_path(ee()->config->item('profile_trigger')),
-                'forum_path' => $this->forum_path(),
-                'image_url' => $this->image_url,
-                'theme_path' => ee('Theme')->getPath('forum/' . $this->theme . '/forum_member/'),
-                'css_file_path' => '',
-                'board_id' => $this->fetch_pref('board_id')
-            )
+        $properties = array(
+            'trigger' => ee()->config->item('profile_trigger'),
+            'theme_class' => 'theme_member',
+            'in_forum' => true,
+            'is_admin' => true,
+            'basepath' => $this->forum_path(ee()->config->item('profile_trigger')),
+            'forum_path' => $this->forum_path(),
+            'image_url' => $this->image_url,
+            'theme_path' => ee('Theme')->getPath('forum/' . $this->theme . '/forum_member/'),
+            'css_file_path' => '',
+            'board_id' => $this->fetch_pref('board_id')
         );
+
+        // The forum shows its own breadcrumb. Member modules that still have
+        // one of their own are told not to show it.
+        if (property_exists($this->MBR, 'enable_breadcrumb')) {
+            $properties['enable_breadcrumb'] = false;
+        }
+
+        $this->MBR->_set_properties($properties);
 
         $template = str_replace('{include:member_manager}', $this->MBR->manager(), $template);
 
@@ -887,6 +893,9 @@ class Forum
         } elseif ($method == 'do_split') {
             $action = reduce_double_slashes($this->forum_path($this->current_request . '/' . $hidden['topic_id']));
             //print_r(get_object_vars($this));
+        } elseif ($method == 'do_report') {
+            // So the forum's own path is known when building the email's link
+            $action = $this->forum_path('/' . $this->current_request . '/' . $this->current_id . '/');
         }
 
         return ee()->functions->form_declaration(
