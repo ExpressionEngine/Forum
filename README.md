@@ -25,6 +25,18 @@ The ExpressionEngine Discussion Forum Module allows you to create and manage a f
 
 ## Changelog
 
+### 5.2.0
+
+- Fixed PHP 8.1 through 8.6 deprecation notices and warnings.
+- Fixed a fatal error on some reply pages when the forum is shown in a template.
+- Fixed "Notify moderators" settings not saving when creating forums and categories.
+- Fixed moderator notification settings and notification recipients.
+- Fixed links in report emails to moderators.
+- Fixed newest-first pagination in threads.
+- Fixed errors on the offline page, and when a topic or post was removed while a form was open.
+- Fixed control panel errors when saving with no permission boxes ticked.
+- Security hardening.
+
 ### 5.1.3
 
 - Fixed PHP deprecation issues.
