@@ -29,6 +29,13 @@ class Forum_Core extends Forum
     protected $member_admin_cache = array();
 
     /**
+     * All of a member's role IDs, by member ID
+     *
+     * @var array
+     */
+    protected $member_role_cache = array();
+
+    /**
      * Construct
      */
     public function __construct()
@@ -701,8 +708,8 @@ class Forum_Core extends Forum
         // we need to look it up
 
         if ($member_id != 0 and $group_id == 0) {
-            if ($member_id == ee()->session->userdata('member_id')) {
-                return ee('Permission')->isSuperAdmin();
+            if ($member_id == ee()->session->userdata('member_id') && ee('Permission')->isSuperAdmin()) {
+                return true;
             }
 
             // Super admins are already in admin_members, so only the board's
@@ -712,8 +719,7 @@ class Forum_Core extends Forum
             }
 
             if (! isset($this->member_admin_cache[$member_id])) {
-                $member = ee('Model')->get('Member', $member_id)->with('PrimaryRole', 'Roles', 'RoleGroups')->all()->first();
-                $role_ids = $member ? $member->getAllRoles()->pluck('role_id') : array();
+                $role_ids = $this->_member_role_ids($member_id);
 
                 $this->member_admin_cache[$member_id] = (count(array_intersect($role_ids, $this->admin_groups)) > 0 || in_array(1, $role_ids));
             }
@@ -722,6 +728,28 @@ class Forum_Core extends Forum
         }
 
         return false;
+    }
+
+    /**
+     * All of a member's role IDs: their primary role, their other roles and
+     * the roles in their role groups
+     *
+     * @param int $member_id Member ID
+     * @return array Role IDs
+     */
+    protected function _member_role_ids($member_id)
+    {
+        if (! isset($this->member_role_cache[$member_id])) {
+            if ($member_id == ee()->session->userdata('member_id')) {
+                $member = ee()->session->getMember();
+            } else {
+                $member = ee('Model')->get('Member', $member_id)->with('PrimaryRole', 'Roles', 'RoleGroups')->all()->first();
+            }
+
+            $this->member_role_cache[$member_id] = $member ? $member->getAllRoles()->pluck('role_id') : array();
+        }
+
+        return $this->member_role_cache[$member_id];
     }
 
     /**
@@ -753,7 +781,9 @@ class Forum_Core extends Forum
      */
     public function _mod_permission($item, $forum_id)
     {
-        if (ee()->session->userdata('member_id') == 0) {
+        $member_id = ee()->session->userdata('member_id');
+
+        if ($member_id == 0) {
             return false;
         }
 
@@ -765,47 +795,42 @@ class Forum_Core extends Forum
             return false;
         }
 
-        // Check the cache for the permission
-        $role_ids = ee()->session->getMember()->getAllRoles()->pluck('role_id');
+        // Fetch the forum's moderator entries for this member and all of their
+        // roles once. A member may be a moderator in their own name and through
+        // several roles, each with different rights: every entry is kept
+        if (! isset($this->current_moderator[$forum_id])) {
+            $role_ids = array_map('intval', $this->_member_role_ids($member_id));
 
-        foreach ($role_ids as $role_id) {
-            if (isset($this->current_moderator[$forum_id][$role_id][$item])) {
-                return ($this->current_moderator[$forum_id][$role_id][$item] == 'y') ? true : false;
+            $who = 'mod_member_id = ' . (int) $member_id;
+
+            if (! empty($role_ids)) {
+                $who .= ' OR mod_group_id IN (' . implode(', ', $role_ids) . ')';
+            }
+
+            $query = ee()->db->where('mod_forum_id', (int) $forum_id)
+                ->where('(' . $who . ')', null, false)
+                ->get('forum_moderators');
+
+            $perms = array('can_edit', 'can_move', 'can_delete', 'can_change_status', 'can_announce', 'can_view_ip', 'can_merge', 'can_split');
+
+            $this->current_moderator[$forum_id] = array();
+
+            foreach ($query->result_array() as $row) {
+                $entry = array('is_moderator' => 'y');
+
+                foreach ($perms as $perm) {
+                    $entry[$perm] = $row['mod_' . $perm];
+                }
+
+                $this->current_moderator[$forum_id][] = $entry;
             }
         }
 
-        $member_id = ee()->session->userdata('member_id');
-        if (isset($this->current_moderator[$forum_id][$member_id][$item])) {
-            return ($this->current_moderator[$forum_id][$member_id][$item] == 'y') ? true : false;
-        }
-
-        // Fetch the permissions from the DB
-        $query = ee()->db->query("SELECT * FROM exp_forum_moderators WHERE mod_forum_id = '{$forum_id}' AND (mod_member_id = '{$member_id}' OR mod_group_id IN (" . implode(', ', $role_ids) . "))");
-
-        if ($query->num_rows() == 0) {
-            return false;
-        }
-
-        $perms = array('can_edit', 'can_move', 'can_delete', 'can_change_status', 'can_announce', 'can_view_ip', 'can_merge', 'can_split');
-
-        foreach ($query->result_array() as $row) {
-            $id = ($row['mod_group_id'] == 0) ? $row['mod_member_id'] : $row['mod_group_id'];
-
-            $this->current_moderator[$row['mod_forum_id']][$id]['is_moderator'] = 'y';
-
-            foreach ($perms as $perm) {
-                $this->current_moderator[$row['mod_forum_id']][$id][$perm] = $row['mod_' . $perm];
+        // Allowed if any one of their entries allows it
+        foreach ($this->current_moderator[$forum_id] as $entry) {
+            if (isset($entry[$item]) && $entry[$item] == 'y') {
+                return true;
             }
-        }
-
-        foreach ($role_ids as $role_id) {
-            if (isset($this->current_moderator[$forum_id][$role_id][$item])) {
-                return ($this->current_moderator[$forum_id][$role_id][$item] == 'y') ? true : false;
-            }
-        }
-
-        if (isset($this->current_moderator[$forum_id][$member_id][$item])) {
-            return ($this->current_moderator[$forum_id][$member_id][$item] == 'y') ? true : false;
         }
 
         return false;
@@ -3110,7 +3135,8 @@ class Forum_Core extends Forum
             } else {
                 if ($mod_query->num_rows() > 0) {
                     foreach ($mod_query->result_array() as $mod) {
-                        if ($mod['mod_member_id'] == $row['author_id'] or $mod['mod_group_id'] == $row['role_id']) {
+                        if ($mod['mod_member_id'] == $row['author_id'] or
+                            ($mod['mod_group_id'] != 0 && in_array($mod['mod_group_id'], $this->_member_role_ids($row['author_id'])))) {
                             $rank_class = 'rankModerator';
                             $rank_title = lang('moderator');
 
@@ -9610,32 +9636,36 @@ class Forum_Core extends Forum
     /**
      * HTTP Basic authentication for a feed
      *
-     * Only members with a role found in every one of the required permission
-     * lists are let in. Sends a 401 and exits if the login fails or the
-     * member doesn't have such a role.
+     * The member must have, among all of their roles, one role in each of the
+     * required permission lists; different roles may meet different lists.
+     * Each list is checked with EE's own HTTP Basic login, which lets a member
+     * in when any one of their roles is allowed. Sends a 401 and exits if the
+     * login fails or a list isn't met.
      *
      * @param array $required Role lists, such as '|1|5|'
      * @return bool TRUE when authenticated
      */
     protected function _feed_http_authenticate($required)
     {
-        $allowed_roles = null;
+        $all_roles = null;
 
         foreach ($required as $permissions) {
-            $roles = array_filter(explode('|', $permissions), 'strlen');
-            $allowed_roles = ($allowed_roles === null) ? $roles : array_intersect($allowed_roles, $roles);
-        }
+            $allowed_roles = array_values(array_filter(explode('|', $permissions), 'strlen'));
+            sort($allowed_roles);
 
-        $allowed_roles = array_values((array) $allowed_roles);
-        sort($allowed_roles);
+            // The login is the same for every forum in the feed, so only check
+            // it once for each list
+            $key = implode('|', $allowed_roles);
 
-        // The login is the same for every forum in the feed, so only check
-        // it once for each set of roles
-        $key = implode('|', $allowed_roles);
+            if (isset($this->feed_http_auth_cache[$key])) {
+                continue;
+            }
 
-        if (! isset($this->feed_http_auth_cache[$key])) {
             // The auth library takes the roles that are NOT allowed
-            $all_roles = ee('Model')->get('Role')->all()->pluck('role_id');
+            if ($all_roles === null) {
+                $all_roles = ee('Model')->get('Role')->all()->pluck('role_id');
+            }
+
             $not_allowed = array_values(array_diff($all_roles, $allowed_roles));
 
             ee()->load->library('auth');
@@ -9645,7 +9675,7 @@ class Forum_Core extends Forum
             );
         }
 
-        return $this->feed_http_auth_cache[$key];
+        return true;
     }
 
     /**
