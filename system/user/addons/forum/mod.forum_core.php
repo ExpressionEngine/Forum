@@ -640,7 +640,9 @@ class Forum_Core extends Forum
         }
 
         $admin_role = ee('Model')->get('Role', 1)->first();
-        $this->admin_members = array_merge($this->admin_members, $admin_role->Members->pluck('member_id'));
+        if ($admin_role) {
+            $this->admin_members = array_merge($this->admin_members, $admin_role->getAllMembersData('member_id'));
+        }
 
         $query = ee()->db->select('admin_group_id, admin_member_id')
             ->get_where(
@@ -4413,7 +4415,9 @@ class Forum_Core extends Forum
      */
     public function fetch_superadmins()
     {
-        return ee('Model')->get('Role', 1)->first()->Members->pluck('member_id');
+        $admin_role = ee('Model')->get('Role', 1)->first();
+
+        return $admin_role ? $admin_role->getAllMembersData('member_id') : array();
     }
 
     /**

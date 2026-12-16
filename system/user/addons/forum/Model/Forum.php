@@ -247,8 +247,10 @@ class Forum extends Model
             }
 
             if ($moderator->Role) {
-                foreach ($moderator->Role->Members as $member) {
-                    $email_string .= ',' . $member->email;
+                foreach ($moderator->Role->getAllMembersData('email') as $email) {
+                    if (! empty($email)) {
+                        $email_string .= ',' . $email;
+                    }
                 }
             }
         }
