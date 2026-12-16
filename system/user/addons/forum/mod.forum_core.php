@@ -678,7 +678,7 @@ class Forum_Core extends Forum
         if ($member_id == 0) {
             $member_id = ee()->session->userdata('member_id');
 
-            if ($member_id == 0) {
+            if ($member_id == 0 || $this->_is_banned_member($member_id)) {
                 return false;
             }
 
@@ -687,12 +687,16 @@ class Forum_Core extends Forum
             }
         }
 
+        if ((is_array($group_id) && in_array(2, $group_id)) || (! is_array($group_id) && $group_id == 2)) {
+            return false;
+        }
+
         if (! $this->_fetch_administrators()) {
             return false;
         }
 
         if (in_array($member_id, $this->admin_members)) {
-            return true;
+            return ! $this->_is_banned_member($member_id);
         }
 
         if (is_array($group_id)) {
@@ -710,8 +714,14 @@ class Forum_Core extends Forum
         // we need to look it up
 
         if ($member_id != 0 and $group_id == 0) {
-            if ($member_id == ee()->session->userdata('member_id') && ee('Permission')->isSuperAdmin()) {
-                return true;
+            if ($member_id == ee()->session->userdata('member_id')) {
+                if ($this->_is_banned_member($member_id)) {
+                    return false;
+                }
+
+                if (ee('Permission')->isSuperAdmin()) {
+                    return true;
+                }
             }
 
             // Super admins are already in admin_members, so only the board's
@@ -723,13 +733,37 @@ class Forum_Core extends Forum
             if (! isset($this->member_admin_cache[$member_id])) {
                 $role_ids = $this->_member_role_ids($member_id);
 
-                $this->member_admin_cache[$member_id] = (count(array_intersect($role_ids, $this->admin_groups)) > 0 || in_array(1, $role_ids));
+                $this->member_admin_cache[$member_id] = ! in_array(2, $role_ids)
+                    && (count(array_intersect($role_ids, $this->admin_groups)) > 0 || in_array(1, $role_ids));
             }
 
             return $this->member_admin_cache[$member_id];
         }
 
         return false;
+    }
+
+    /**
+     * Check whether a member has the Banned role (primary, secondary, or via role group)
+     *
+     * @param int $member_id Member ID (0 for current session member)
+     * @return bool
+     */
+    protected function _is_banned_member($member_id = 0)
+    {
+        if ($member_id == 0) {
+            $member_id = ee()->session->userdata('member_id');
+        }
+
+        if ($member_id == 0) {
+            return false;
+        }
+
+        if ($member_id == ee()->session->userdata('member_id') && ee()->session->userdata('role_id') == 2) {
+            return true;
+        }
+
+        return in_array(2, $this->_member_role_ids($member_id));
     }
 
     /**
@@ -759,6 +793,10 @@ class Forum_Core extends Forum
      */
     public function _permission($item, $permission_array)
     {
+        if ($this->_is_banned_member()) {
+            return false;
+        }
+
         if ($this->_is_admin()) {
             return true;
         }
@@ -785,7 +823,7 @@ class Forum_Core extends Forum
     {
         $member_id = ee()->session->userdata('member_id');
 
-        if ($member_id == 0) {
+        if ($member_id == 0 || $this->_is_banned_member($member_id)) {
             return false;
         }
 
