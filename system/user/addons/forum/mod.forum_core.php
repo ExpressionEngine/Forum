@@ -7208,8 +7208,9 @@ class Forum_Core extends Forum
         $addresses = array();
 
         $forum = ee('Model')->get('forum:Forum', $forum_id)->first();
-        $addresses = explode(',', $forum->getModeratorEmailString());
-        $addresses = array_unique($addresses);
+        $addresses = $forum
+            ? array_unique(array_filter(array_map('trim', explode(',', $forum->getModeratorEmailString()))))
+            : array();
 
         // Send the notifications
 
