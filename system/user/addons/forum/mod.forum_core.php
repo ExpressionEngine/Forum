@@ -4028,6 +4028,10 @@ class Forum_Core extends Forum
                 return $this->trigger_error('not_authorized');
             }
 
+            if ($this->_is_super_admin_post($meta[$this->current_id]['author_id'])) {
+                return $this->trigger_error('not_authorized');
+            }
+
             // Load the form helper
             ee()->load->helper(array('security', 'form'));
 
@@ -4067,6 +4071,10 @@ class Forum_Core extends Forum
             // If the user performing the edit is not the orginal author we'll verify that they have the proper permissions
 
             if ($meta[$this->current_id]['author_id'] != ee()->session->userdata('member_id') and ! $this->_mod_permission('can_edit', $meta[$this->current_id]['forum_id'])) {
+                return $this->trigger_error('not_authorized');
+            }
+
+            if ($this->_is_super_admin_post($meta[$this->current_id]['author_id'])) {
                 return $this->trigger_error('not_authorized');
             }
 
