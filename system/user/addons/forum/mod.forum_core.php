@@ -775,17 +775,77 @@ class Forum_Core extends Forum
      */
     protected function _member_role_ids($member_id)
     {
+        $member_id = (int) $member_id;
+
+        if ($member_id <= 0) {
+            return array();
+        }
+
         if (! isset($this->member_role_cache[$member_id])) {
             if ($member_id == ee()->session->userdata('member_id')) {
                 $member = ee()->session->getMember();
             } else {
-                $member = ee('Model')->get('Member', $member_id)->with('PrimaryRole', 'Roles', 'RoleGroups')->all()->first();
+                $member = ee('Model')->get('Member', $member_id)
+                    ->with('PrimaryRole', 'Roles', array('RoleGroups' => 'Roles'))
+                    ->all()
+                    ->first();
             }
 
             $this->member_role_cache[$member_id] = $member ? $member->getAllRoles()->pluck('role_id') : array();
         }
 
         return $this->member_role_cache[$member_id];
+    }
+
+    /**
+     * Bulk-load role IDs for a list of post rows to avoid per-author queries
+     *
+     * @param array $rows Post rows containing author_id and role_id
+     * @return void
+     */
+    protected function _preload_member_role_ids(array $rows)
+    {
+        $member_ids = array();
+
+        foreach ($rows as $row) {
+            $author_id = (int) ($row['author_id'] ?? 0);
+
+            if ($author_id <= 0 || isset($this->member_role_cache[$author_id])) {
+                continue;
+            }
+
+            $primary_role_id = (int) ($row['role_id'] ?? 0);
+            $this->member_role_cache[$author_id] = ($primary_role_id > 0) ? array($primary_role_id) : array();
+            $member_ids[$author_id] = $author_id;
+        }
+
+        if (empty($member_ids)) {
+            return;
+        }
+
+        $ids = array_values($member_ids);
+
+        $roles_query = ee()->db->select('member_id, role_id')
+            ->where_in('member_id', $ids)
+            ->get('members_roles');
+
+        foreach ($roles_query->result_array() as $row) {
+            $this->member_role_cache[(int) $row['member_id']][] = (int) $row['role_id'];
+        }
+
+        $groups_query = ee()->db->select('mrg.member_id, rrg.role_id')
+            ->from('members_role_groups mrg')
+            ->join('roles_role_groups rrg', 'rrg.group_id = mrg.group_id')
+            ->where_in('mrg.member_id', $ids)
+            ->get();
+
+        foreach ($groups_query->result_array() as $row) {
+            $this->member_role_cache[(int) $row['member_id']][] = (int) $row['role_id'];
+        }
+
+        foreach ($ids as $id) {
+            $this->member_role_cache[$id] = array_values(array_unique($this->member_role_cache[$id]));
+        }
     }
 
     /**
@@ -3085,6 +3145,24 @@ class Forum_Core extends Forum
 
         if (preg_match("/" . LD . "switch\s*=\s*(\042|\047)([^\\1]*?)\\1" . RD . "/si", $template, $smatch)) {
             $switches = explode('|', $smatch['2']);
+        }
+
+        $has_role_mods = false;
+
+        if ($mod_query->num_rows() > 0) {
+            foreach ($mod_query->result_array() as $mod) {
+                if ($mod['mod_group_id'] != 0) {
+                    $has_role_mods = true;
+
+                    break;
+                }
+            }
+        }
+
+        $this->_fetch_administrators();
+
+        if ($has_role_mods || ! empty($this->admin_groups)) {
+            $this->_preload_member_role_ids($query->result_array());
         }
 
         foreach ($query->result_array() as $row) {
