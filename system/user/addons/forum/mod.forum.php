@@ -13,8 +13,8 @@
  */
 class Forum
 {
-    public $version = '5.1.3';
-    public $build = '20260305';
+    public $version = '5.2.0';
+    public $build = '20261215';
     public $use_site_profile = false;
     public $search_limit = 250; // Maximum number of search results (x2 since it can include this number of topics + this number of posts)
     public $return_data = '';
@@ -104,7 +104,10 @@ class Forum
         // If not, only super admins can view it
         if ($this->preferences['board_enabled'] == 'n'
             && ! ee('Permission')->isSuperAdmin()) {
-            return $this->display_forum('offline_page');
+            $this->display_forum('offline_page');
+            $this->_stop_action_request();
+
+            return;
         }
 
         // first part of this conditional protects when someone happens
@@ -131,14 +134,16 @@ class Forum
             // Before serving the page we'll see if the user is authorized
 
             if (! $this->forum_core->_is_authorized()) {
-                $this->forum_core->set_page_title(lang('error'));
-                $error = $this->forum_core->display_forum('error_page');
-
                 if ($this->use_trigger() === false) {
                     $this->return_data = $this->forum_core->return_data;
-                } else {
-                    return $error;
                 }
+
+                $this->_stop_action_request();
+
+                // Stop here. trigger_error() has already built the error page and
+                // set the current_id to 'error', so the requested page must not be
+                // processed
+                return;
             }
 
             // Display Requested Page
@@ -152,6 +157,20 @@ class Forum
 
             // If Template Parser Request
             $this->return_data = $this->forum_core->return_data;
+        }
+    }
+
+    /**
+     * Stop an action request after displaying an error from the constructor
+     *
+     * EE would otherwise go on to call the action's method, replacing the
+     * error we want the user to see.
+     */
+    protected function _stop_action_request()
+    {
+        if (ee()->input->get_post('ACT')) {
+            ee()->output->_display();
+            exit;
         }
     }
 
@@ -439,6 +458,11 @@ class Forum
         if ($this->current_request != 'search_results' and $this->current_request != 'search_thread' and ! is_numeric($this->current_id)) {
             $this->current_id = '';
         }
+
+        // Search IDs are an md5 hash, followed by a topic ID for search_thread
+        if (($this->current_request == 'search_results' or $this->current_request == 'search_thread') and ! ctype_alnum((string) $this->current_id)) {
+            $this->current_id = '';
+        }
     }
 
     /**
@@ -516,6 +540,9 @@ class Forum
             //
             // -------------------------------------------
         }
+
+        // Elements that bail out early, via trigger_error() for example, return null
+        $element = (string) $element;
 
         if ($this->return_data == '') {
             $this->return_data = $element;
@@ -719,21 +746,26 @@ class Forum
 
         $this->MBR = new Member();
 
-        $this->MBR->_set_properties(
-            array(
-                'trigger' => ee()->config->item('profile_trigger'),
-                'theme_class' => 'theme_member',
-                'in_forum' => true,
-                'is_admin' => true,
-                'enable_breadcrumb' => false,
-                'basepath' => $this->forum_path(ee()->config->item('profile_trigger')),
-                'forum_path' => $this->forum_path(),
-                'image_url' => $this->image_url,
-                'theme_path' => ee('Theme')->getPath('forum/' . $this->theme . '/forum_member/'),
-                'css_file_path' => '',
-                'board_id' => $this->fetch_pref('board_id')
-            )
+        $properties = array(
+            'trigger' => ee()->config->item('profile_trigger'),
+            'theme_class' => 'theme_member',
+            'in_forum' => true,
+            'is_admin' => true,
+            'basepath' => $this->forum_path(ee()->config->item('profile_trigger')),
+            'forum_path' => $this->forum_path(),
+            'image_url' => $this->image_url,
+            'theme_path' => ee('Theme')->getPath('forum/' . $this->theme . '/forum_member/'),
+            'css_file_path' => '',
+            'board_id' => $this->fetch_pref('board_id')
         );
+
+        // The forum shows its own breadcrumb. Member modules that still have
+        // one of their own are told not to show it.
+        if (property_exists($this->MBR, 'enable_breadcrumb')) {
+            $properties['enable_breadcrumb'] = false;
+        }
+
+        $this->MBR->_set_properties($properties);
 
         $template = str_replace('{include:member_manager}', $this->MBR->manager(), $template);
 
@@ -861,6 +893,9 @@ class Forum
         } elseif ($method == 'do_split') {
             $action = reduce_double_slashes($this->forum_path($this->current_request . '/' . $hidden['topic_id']));
             //print_r(get_object_vars($this));
+        } elseif ($method == 'do_report') {
+            // So the forum's own path is known when building the email's link
+            $action = $this->forum_path('/' . $this->current_request . '/' . $this->current_id . '/');
         }
 
         return ee()->functions->form_declaration(
@@ -914,7 +949,13 @@ class Forum
         // if the user is running their site in session only mode
         ee()->functions->template_type = 'webpage';
 
-        $trigger = (isset($_GET['trigger'])) ? $_GET['trigger'] : $this->trigger;
+        $trigger = $this->trigger;
+
+        // Action links pass the trigger or template path along
+        if (isset($_GET['trigger']) && is_string($_GET['trigger']) && preg_match('#^[\w\-./]+\z#', $_GET['trigger']) && strpos($_GET['trigger'], '..') === false) {
+            $trigger = $_GET['trigger'];
+        }
+
         $this->basepath = ee()->functions->create_url($trigger) . '/';
     }
 
@@ -964,6 +1005,9 @@ class Forum
      */
     protected function _convert_special_chars($str, $convert_amp = false)
     {
+        // Names can be null, when a post's author no longer exists for example
+        $str = (string) $str;
+
         // If we convert &'s for strings that have typography performed on them,
         // then they will be double-converted
         if ($convert_amp === true) {
@@ -994,6 +1038,18 @@ class Forum
      */
     public function _final_prep($str)
     {
+        // Forum_Core loads the template library, but the offline page is
+        // displayed without it
+        if (! isset(ee()->TMPL)) {
+            ee()->load->library('template', null, 'TMPL');
+        }
+
+        // Action requests construct this class before EE sets the CSRF token, so
+        // it isn't available if an error page is displayed from the constructor
+        if (! defined('CSRF_TOKEN')) {
+            ee()->security->have_valid_xid();
+        }
+
         // Is the user an admin?
         if (! $this->_is_admin()) {
             $str = $this->deny_if('is_admin', $str);
@@ -1350,7 +1406,7 @@ class Forum
         // we need to look it up
 
         if ($member_id != 0 and $group_id == 0) {
-            if ($member_id = ee()->session->userdata('member_id')) {
+            if ($member_id == ee()->session->userdata('member_id')) {
                 return ee('Permission')->isSuperAdmin();
             }
 
@@ -1570,13 +1626,13 @@ class Forum
         // Is this a forum view?
         if ($request == 'viewforum') {
             if (false !== ($meta = $this->_fetch_forum_metadata($this->current_id))) {
-                $pid = $meta[$this->current_id]['forum_parent'];
+                $pid = (int) $meta[$this->current_id]['forum_parent'];
                 $meta2 = $this->_fetch_forum_metadata($pid);
 
                 $crumbs .= $this->_crumb_trail(
                     array(
                         'link' => $this->forum_path('/viewcategory/' . $pid . '/'),
-                        'title' => $meta2[$pid]['forum_name']
+                        'title' => $meta2[$pid]['forum_name'] ?? ''
                     )
                 );
 
@@ -1591,13 +1647,13 @@ class Forum
         // Is this the thread view?
         if ($request == 'viewthread' or $request == 'split' or $request == 'merge') {
             if (false !== ($meta = $this->_fetch_topic_metadata($this->current_id))) {
-                $pid = $meta[$this->current_id]['forum_parent'];
+                $pid = (int) $meta[$this->current_id]['forum_parent'];
                 $meta2 = $this->_fetch_forum_metadata($pid);
 
                 $crumbs .= $this->_crumb_trail(
                     array(
                         'link' => $this->forum_path('/viewcategory/' . $meta[$this->current_id]['forum_parent'] . '/'),
-                        'title' => $meta2[$pid]['forum_name']
+                        'title' => $meta2[$pid]['forum_name'] ?? ''
                     )
                 );
 
@@ -1631,14 +1687,14 @@ class Forum
         // Is this the announce view?
         if ($request == 'viewannounce') {
             if (false !== ($meta = $this->_fetch_forum_metadata($this->announce_id))) {
-                $pid = $meta[$this->announce_id]['forum_parent'];
+                $pid = (int) $meta[$this->announce_id]['forum_parent'];
                 $meta2 = $this->_fetch_forum_metadata($pid);
                 $meta3 = $this->_fetch_topic_metadata($this->current_id);
 
                 $crumbs .= $this->_crumb_trail(
                     array(
                         'link' => $this->forum_path('/viewcategory/' . $meta[$this->announce_id]['forum_parent'] . '/'),
-                        'title' => $meta2[$pid]['forum_name']
+                        'title' => $meta2[$pid]['forum_name'] ?? ''
                     )
                 );
 
@@ -1660,13 +1716,13 @@ class Forum
         // Is this the submission page view?
         if ($request == 'newtopic') {
             if (false !== ($meta = $this->_fetch_forum_metadata($this->current_id))) {
-                $pid = $meta[$this->current_id]['forum_parent'];
+                $pid = (int) $meta[$this->current_id]['forum_parent'];
                 $meta2 = $this->_fetch_forum_metadata($pid);
 
                 $crumbs .= $this->_crumb_trail(
                     array(
                         'link' => $this->forum_path('/viewcategory/' . $meta[$this->current_id]['forum_parent'] . '/'),
-                        'title' => $meta2[$pid]['forum_name']
+                        'title' => $meta2[$pid]['forum_name'] ?? ''
                     )
                 );
 
@@ -1708,13 +1764,13 @@ class Forum
             }
 
             if (false !== $meta) {
-                $pid = $meta[$this->current_id]['forum_parent'];
+                $pid = (int) $meta[$this->current_id]['forum_parent'];
                 $meta2 = $this->_fetch_forum_metadata($pid);
 
                 $crumbs .= $this->_crumb_trail(
                     array(
                         'link' => $this->forum_path('/viewcategory/' . $meta[$this->current_id]['forum_parent'] . '/'),
-                        'title' => $meta2[$pid]['forum_name']
+                        'title' => $meta2[$pid]['forum_name'] ?? ''
                     )
                 );
 

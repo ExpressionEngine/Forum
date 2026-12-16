@@ -11,6 +11,10 @@
 
 The ExpressionEngine Discussion Forum Module allows you to create and manage a full-featured forum on your site. This includes everything from posting and replying to editing threads and private messaging other users. The Module also allows you to easily administer your forum both for setup and to create and assign Moderators and Administrators. You can even easily change the look and feel of your forum by simply applying another "theme" to it.
 
+## Requirements
+
+ExpressionEngine 6 or later.
+
 ## Features and Management
 
 - [Setting Up Your Forums for the First Time](docs/setup.md)
@@ -24,6 +28,18 @@ The ExpressionEngine Discussion Forum Module allows you to create and manage a f
 - [Other Features](docs/other-features.md)
 
 ## Changelog
+
+### 5.2.0
+
+- Fixed PHP 8.1 through 8.6 deprecation notices and warnings.
+- Fixed a fatal error on some reply pages when the forum is shown in a template.
+- Fixed "Notify moderators" settings not saving when creating forums and categories.
+- Fixed moderator notification settings and notification recipients.
+- Fixed links in report emails to moderators.
+- Fixed newest-first pagination in threads.
+- Fixed errors on the offline page, and when a topic or post was removed while a form was open.
+- Fixed control panel errors when saving with no permission boxes ticked.
+- Security hardening.
 
 ### 5.1.3
 

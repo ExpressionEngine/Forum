@@ -15,6 +15,27 @@
 class Forum_Core extends Forum
 {
     /**
+     * Results of HTTP authentication for feeds, by the roles allowed
+     *
+     * @var array
+     */
+    protected $feed_http_auth_cache = array();
+
+    /**
+     * Whether a member is a forum administrator through a role, by member ID
+     *
+     * @var array
+     */
+    protected $member_admin_cache = array();
+
+    /**
+     * All of a member's role IDs, by member ID
+     *
+     * @var array
+     */
+    protected $member_role_cache = array();
+
+    /**
      * Construct
      */
     public function __construct()
@@ -334,7 +355,7 @@ class Forum_Core extends Forum
 
         $query = ee()->db->query("SELECT topics FROM exp_forum_read_topics
 								 WHERE member_id = '" . ee()->db->escape_str(ee()->session->userdata('member_id')) . "'
-								 AND board_id = '" . $this->fetch_pref('board_id') . "'");
+								 AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
 
         // If there isn't a row yet we'll fetch the cookie version
         if ($query->num_rows() == 0) {
@@ -343,8 +364,12 @@ class Forum_Core extends Forum
 
             if (count($read_topics) > 0) {
                 $this->read_topics_exist = true;
-                ee()->db->query("INSERT INTO exp_forum_read_topics (member_id, board_id, topics, last_visit)
-							VALUES ('" . ee()->db->escape_str(ee()->session->userdata('member_id')) . "', '" . $this->fetch_pref('board_id') . "', '" . serialize($read_topics) . "', '" . ee()->localize->now . "')");
+                ee()->db->insert('forum_read_topics', array(
+                    'member_id' => ee()->session->userdata('member_id'),
+                    'board_id' => $this->fetch_pref('board_id'),
+                    'topics' => serialize($read_topics),
+                    'last_visit' => ee()->localize->now
+                ));
             }
 
             return $read_topics;
@@ -352,11 +377,7 @@ class Forum_Core extends Forum
 
         $this->read_topics_exist = true;
         $length = strlen($query->row('topics'));
-        $topics = @unserialize(stripslashes($query->row('topics')));
-
-        if (! is_array($topics)) {
-            return array();
-        }
+        $topics = $this->_clean_read_topics(@unserialize($query->row('topics'), array('allowed_classes' => false)));
 
         if ($new_id === false) {
             return (count($topics) === 0) ? array() : $topics;
@@ -386,6 +407,25 @@ class Forum_Core extends Forum
     }
 
     /**
+     * Read topics are a list of topic IDs and the times they were read
+     *
+     * @param mixed $topics The decoded list
+     * @return array Integer topic IDs and times
+     */
+    protected function _clean_read_topics($topics)
+    {
+        $clean = array();
+
+        foreach ((is_array($topics) ? $topics : array()) as $topic_id => $time) {
+            if (is_numeric($topic_id) && is_numeric($time)) {
+                $clean[(int) $topic_id] = (int) $time;
+            }
+        }
+
+        return $clean;
+    }
+
+    /**
      * Fetch Tracker Cookie
      */
     public function _fetch_read_topics_cookie($new_id = false)
@@ -396,11 +436,7 @@ class Forum_Core extends Forum
 
         $cookie = ee()->input->cookie('forum_topics');
         $length = strlen($cookie);
-        $topics = @json_decode(stripslashes($cookie), true);
-
-        if (! is_array($topics)) {
-            return array();
-        }
+        $topics = $this->_clean_read_topics(@json_decode(stripslashes($cookie), true));
 
         if ($new_id === false) {
             return (count($topics) === 0) ? array() : $topics;
@@ -541,7 +577,7 @@ class Forum_Core extends Forum
         }
 
         // Can posts be viewed?
-        $pages = array('viewthread', 'newreply', 'edittopic', 'editreply');
+        $pages = array('viewthread', 'viewannounce', 'viewpost', 'viewreply', 'newreply', 'edittopic', 'editreply', 'quotetopic', 'quotereply', 'reporttopic', 'reportreply');
 
         if (! $this->_permission('can_view_topics', $perms) and in_array($this->current_request, $pages)) {
             return $this->trigger_error('can_not_view_posts');
@@ -672,24 +708,48 @@ class Forum_Core extends Forum
         // we need to look it up
 
         if ($member_id != 0 and $group_id == 0) {
-            if ($member_id = ee()->session->userdata('member_id')) {
-                return ee('Permission')->isSuperAdmin();
+            if ($member_id == ee()->session->userdata('member_id') && ee('Permission')->isSuperAdmin()) {
+                return true;
             }
 
-            $member = ee('Model')->get('Member', $member_id)->with('PrimaryRole', 'Roles', 'RoleGroups')->all()->first();
-
-            if (! $member) {
+            // Super admins are already in admin_members, so only the board's
+            // administrator roles are left: no need to load the member without them
+            if (empty($this->admin_groups)) {
                 return false;
             }
 
-            $role_ids = $member->getAllRoles()->pluck('role_id');
+            if (! isset($this->member_admin_cache[$member_id])) {
+                $role_ids = $this->_member_role_ids($member_id);
 
-            $in_admin = array_intersect($role_ids, $this->admin_groups);
+                $this->member_admin_cache[$member_id] = (count(array_intersect($role_ids, $this->admin_groups)) > 0 || in_array(1, $role_ids));
+            }
 
-            return (! empty($in_admin) || in_array(1, $role_ids));
+            return $this->member_admin_cache[$member_id];
         }
 
         return false;
+    }
+
+    /**
+     * All of a member's role IDs: their primary role, their other roles and
+     * the roles in their role groups
+     *
+     * @param int $member_id Member ID
+     * @return array Role IDs
+     */
+    protected function _member_role_ids($member_id)
+    {
+        if (! isset($this->member_role_cache[$member_id])) {
+            if ($member_id == ee()->session->userdata('member_id')) {
+                $member = ee()->session->getMember();
+            } else {
+                $member = ee('Model')->get('Member', $member_id)->with('PrimaryRole', 'Roles', 'RoleGroups')->all()->first();
+            }
+
+            $this->member_role_cache[$member_id] = $member ? $member->getAllRoles()->pluck('role_id') : array();
+        }
+
+        return $this->member_role_cache[$member_id];
     }
 
     /**
@@ -721,7 +781,9 @@ class Forum_Core extends Forum
      */
     public function _mod_permission($item, $forum_id)
     {
-        if (ee()->session->userdata('member_id') == 0) {
+        $member_id = ee()->session->userdata('member_id');
+
+        if ($member_id == 0) {
             return false;
         }
 
@@ -733,47 +795,42 @@ class Forum_Core extends Forum
             return false;
         }
 
-        // Check the cache for the permission
-        $role_ids = ee()->session->getMember()->getAllRoles()->pluck('role_id');
+        // Fetch the forum's moderator entries for this member and all of their
+        // roles once. A member may be a moderator in their own name and through
+        // several roles, each with different rights: every entry is kept
+        if (! isset($this->current_moderator[$forum_id])) {
+            $role_ids = array_map('intval', $this->_member_role_ids($member_id));
 
-        foreach ($role_ids as $role_id) {
-            if (isset($this->current_moderator[$forum_id][$role_id][$item])) {
-                return ($this->current_moderator[$forum_id][$role_id][$item] == 'y') ? true : false;
+            $who = 'mod_member_id = ' . (int) $member_id;
+
+            if (! empty($role_ids)) {
+                $who .= ' OR mod_group_id IN (' . implode(', ', $role_ids) . ')';
+            }
+
+            $query = ee()->db->where('mod_forum_id', (int) $forum_id)
+                ->where('(' . $who . ')', null, false)
+                ->get('forum_moderators');
+
+            $perms = array('can_edit', 'can_move', 'can_delete', 'can_change_status', 'can_announce', 'can_view_ip', 'can_merge', 'can_split');
+
+            $this->current_moderator[$forum_id] = array();
+
+            foreach ($query->result_array() as $row) {
+                $entry = array('is_moderator' => 'y');
+
+                foreach ($perms as $perm) {
+                    $entry[$perm] = $row['mod_' . $perm];
+                }
+
+                $this->current_moderator[$forum_id][] = $entry;
             }
         }
 
-        $member_id = ee()->session->userdata('member_id');
-        if (isset($this->current_moderator[$forum_id][$member_id][$item])) {
-            return ($this->current_moderator[$forum_id][$member_id][$item] == 'y') ? true : false;
-        }
-
-        // Fetch the permissions from the DB
-        $query = ee()->db->query("SELECT * FROM exp_forum_moderators WHERE mod_forum_id = '{$forum_id}' AND (mod_member_id = '{$member_id}' OR mod_group_id IN (" . implode(', ', $role_ids) . "))");
-
-        if ($query->num_rows() == 0) {
-            return false;
-        }
-
-        $perms = array('can_edit', 'can_move', 'can_delete', 'can_change_status', 'can_announce', 'can_view_ip', 'can_merge', 'can_split');
-
-        foreach ($query->result_array() as $row) {
-            $id = ($row['mod_group_id'] == 0) ? $row['mod_member_id'] : $row['mod_group_id'];
-
-            $this->current_moderator[$row['mod_forum_id']][$id]['is_moderator'] = 'y';
-
-            foreach ($perms as $perm) {
-                $this->current_moderator[$row['mod_forum_id']][$id][$perm] = $row['mod_' . $perm];
+        // Allowed if any one of their entries allows it
+        foreach ($this->current_moderator[$forum_id] as $entry) {
+            if (isset($entry[$item]) && $entry[$item] == 'y') {
+                return true;
             }
-        }
-
-        foreach ($role_ids as $role_id) {
-            if (isset($this->current_moderator[$forum_id][$role_id][$item])) {
-                return ($this->current_moderator[$forum_id][$role_id][$item] == 'y') ? true : false;
-            }
-        }
-
-        if (isset($this->current_moderator[$forum_id][$member_id][$item])) {
-            return ($this->current_moderator[$forum_id][$member_id][$item] == 'y') ? true : false;
         }
 
         return false;
@@ -897,7 +954,7 @@ class Forum_Core extends Forum
             }
         }
 
-        ee()->db->query(ee()->db->update_string('exp_forums', $data, "forum_id='{$forum_id}'"));
+        ee()->db->query(ee()->db->update_string('exp_forums', $data, array('forum_id' => (int) $forum_id)));
         unset($data);
 
         // Update member stats
@@ -1004,7 +1061,7 @@ class Forum_Core extends Forum
             $res = ee()->db->get_where('forum_posts', array('author_id' => $member_id));
             $total_forum_posts = $res->row('count');
 
-            ee()->db->query(ee()->db->update_string('exp_members', array('total_forum_topics' => $total_forum_topics, 'total_forum_posts' => $total_forum_posts), "member_id = '{$member_id}'"));
+            ee()->db->query(ee()->db->update_string('exp_members', array('total_forum_topics' => $total_forum_topics, 'total_forum_posts' => $total_forum_posts), array('member_id' => (int) $member_id)));
         }
     }
 
@@ -1013,13 +1070,8 @@ class Forum_Core extends Forum
      */
     public function _feed_builder()
     {
-        // Grab them prefs
-        ee()->db->select('forum_id, forum_is_cat, forum_status,
-							   forum_permissions, forum_enable_rss,
-							   forum_use_http_auth')
-            ->where('board_id', $this->fetch_pref('board_id'));
-
         // Are there specific forums being requested?
+        $requested = false;
         $feed_id = ee()->uri->segment(3 + $this->seg_addition);
 
         if ($feed_id !== false) {
@@ -1027,82 +1079,59 @@ class Forum_Core extends Forum
             $feed_id = preg_replace("|^_*(.*?)_*$|", "\\1", $feed_id);
 
             if (! preg_match("/^[0-9_]+$/i", $feed_id)) {
-                ee()->db->_reset_select();
-
                 return $this->trigger_error('no_feed_specified');
             }
 
-            $ids = explode('_', $feed_id);
-            $ids = array_map('intval', $ids);
-
-            ee()->db->where_in('forum_id', $ids);
+            $requested = array_map('intval', explode('_', $feed_id));
         }
 
-        $query = ee()->db->get('forums');
+        // Fetch every forum and category on the board, as a forum's
+        // category has to be checked even when only the forum is requested
+        $query = ee()->db->select('forum_id, forum_parent, forum_is_cat, forum_status,
+							   forum_permissions, forum_enable_rss,
+							   forum_use_http_auth')
+            ->where('board_id', $this->fetch_pref('board_id'))
+            ->get('forums');
 
-        if ($query->num_rows() == 0) {
-            return $this->trigger_error('no_feed_specified');
-        }
-
-        $enable_cluster = true;
-        $ids = array();
+        $forums = array();
 
         foreach ($query->result_array() as $row) {
-            // Are feeds enabled for this forum?
-            if ($row['forum_enable_rss'] == 'n') {
+            $row['forum_permissions'] = empty($row['forum_permissions']) ? array() : unserialize(stripslashes($row['forum_permissions']));
+            $forums[$row['forum_id']] = $row;
+        }
+
+        $ids = array();
+
+        foreach ($forums as $forum_id => $row) {
+            if ($requested !== false && ! in_array($forum_id, $requested)) {
                 continue;
             }
 
-            // Unserialize the permissions for this forum
-            $row['forum_permissions'] = unserialize(stripslashes($row['forum_permissions']));
-
-            $can_view_forum = explode('|', substr($row['forum_permissions']['can_view_forum'], 1, -1));
-            $can_view_hidden = explode('|', substr($row['forum_permissions']['can_view_hidden'], 1, -1));
-
-            // Can the user view the category cluster?
-            // If the cluster is not viewable we need to suppress all forums contained within it
-
-            if ($row['forum_is_cat'] == 'y') {
-                $enable_cluster = (! $this->_permission('can_view_forum', $row['forum_permissions'])) ? false : true;
-            }
-
-            if ($enable_cluster === false) {
+            // Categories have no topics, and are we allowed a feed for this forum?
+            if ($row['forum_is_cat'] == 'y' or $row['forum_enable_rss'] == 'n') {
                 continue;
             }
 
-            // Can the user view the current forum?
-            if ($row['forum_status'] != 'c' &&
-                ! $this->_permission('can_view_forum', $row['forum_permissions'])) {
-                if ($row['forum_use_http_auth'] == 'y') {
-                    ee()->load->library('auth');
-                    ee()->auth->authenticate_http_basic(
-                        $can_view_forum,
-                        $this->realm
-                    );
+            $required = $this->_feed_required_permissions($row, $forums[(int) $row['forum_parent']] ?? null);
+
+            $allowed = true;
+
+            foreach ($required as $permissions) {
+                if (! $this->_permission('can_view', array('can_view' => $permissions))) {
+                    $allowed = false;
+
+                    break;
                 }
             }
 
-            // Can the user view the current hidden forum?
-            if ($row['forum_status'] == 'c' &&
-                ! $this->_permission('can_view_hidden', $row['forum_permissions'])) {
-                if ($row['forum_is_cat'] == 'y') {
-                    $enable_cluster = false;
-                }
-
-                if ($row['forum_use_http_auth'] == 'y') {
-                    ee()->load->library('auth');
-                    ee()->auth->authenticate_http_basic(
-                        $can_view_forum,
-                        $this->realm
-                    );
-                } else {
-                    continue;
-                }
+            // Members who can't view the forum may still log in for its feed,
+            // if the forum allows it. A failed login stops with a 401.
+            if (! $allowed && $row['forum_use_http_auth'] == 'y') {
+                $allowed = $this->_feed_http_authenticate($required);
             }
 
-            // Store the ID
-            if ($row['forum_is_cat'] == 'n') {
-                $ids[] = $row['forum_id'];
+            if ($allowed) {
+                $ids[] = $forum_id;
             }
         }
 
@@ -1127,7 +1156,6 @@ class Forum_Core extends Forum
             ->join('members lp', 'lp.member_id = t.last_post_author_id', 'left')
             ->where('t.announcement', 'n', '', false)
             ->where_in('t.forum_id', $ids)
-            ->or_where_in('t.moved_forum_id', $ids)
             ->where('t.board_id', $this->fetch_pref('board_id'))
             ->order_by('t.topic_date', "DESC")
             ->limit(10)
@@ -1244,8 +1272,8 @@ class Forum_Core extends Forum
             $temp = str_replace('{topic_id}', $row['topic_id'], $temp);
             $temp = str_replace('{title}', $title, $temp);
             $temp = str_replace('{body}', $body, $temp);
-            $temp = str_replace('{author}', $row['author'], $temp);
-            $temp = str_replace('{email}', $row['email'], $temp);
+            $temp = str_replace('{author}', $row['author'] ?? '', $temp);
+            $temp = str_replace('{email}', $row['email'] ?? '', $temp);
             $temp = str_replace('{path:view_thread}', $this->forum_path('/viewthread/' . $row['topic_id'] . '/'), $temp);
             $temp = str_replace('{trimmed_url}', $trimmed_url, $temp);
             $temp = str_replace('{relative_url}', $relative_url, $temp);
@@ -1284,9 +1312,18 @@ class Forum_Core extends Forum
      */
     public function view_post_redirect()
     {
-        $topic_id = $this->post_metadata[$this->current_id]['topic_id'];
-        $post_limit = $this->post_metadata[$this->current_id]['forum_posts_perpage'];
+        if (false === ($meta = $this->_fetch_post_metadata($this->current_id))) {
+            return $this->trigger_error();
+        }
+
+        $topic_id = $meta[$this->current_id]['topic_id'];
+        $post_limit = $meta[$this->current_id]['forum_posts_perpage'];
         $post_number = 0;
+
+        // Same fallback as threads()
+        if ($post_limit == 0 or ! is_numeric($post_limit)) {
+            $post_limit = 15;
+        }
 
         // Find out where in the post order the post is
         $query = ee()->db->select('post_id')->where('topic_id', $topic_id)
@@ -1302,7 +1339,7 @@ class Forum_Core extends Forum
         }
 
         // invert the post number if the sort order is descending
-        $post_number = ($this->post_metadata[$this->current_id]['forum_post_order'] == 'd') ? $query->num_rows() - $post_number : $post_number;
+        $post_number = ($meta[$this->current_id]['forum_post_order'] == 'd') ? $query->num_rows() - 1 - $post_number : $post_number;
 
         $page = floor($post_number / $post_limit) * $post_limit;
         $pag_seg = ($page > 0) ? "P" . $page . "/" : '';
@@ -1440,7 +1477,7 @@ class Forum_Core extends Forum
         $table_head = str_replace('{category_id}', $row['forum_id'], $table_head);
 
         if (preg_match("/\{if\s+category_description}(.*?){\/if\}/s", $table_head, $match)) {
-            $match['1'] = str_replace('{category_description}', $row['forum_description'], $match['1']);
+            $match['1'] = str_replace('{category_description}', $row['forum_description'] ?? '', $match['1']);
 
             $table_head = str_replace($match['0'], $match['1'], $table_head);
         }
@@ -1598,7 +1635,7 @@ class Forum_Core extends Forum
                 $temp = ee()->TMPL->parse_date_variables($recent_chunk['1'], array('last_post' => $row['forum_last_post_date']));
 
                 $temp = str_replace('{title}', $this->_convert_special_chars($row['forum_last_post_title']), $temp);
-                $temp = str_replace('{author}', $row['forum_last_post_author'], $temp);
+                $temp = str_replace('{author}', $row['forum_last_post_author'] ?? '', $temp);
                 $temp = str_replace('{path:member_profile}', $this->profile_path($row['forum_last_post_author_id']), $temp);
 
                 $table_rows = str_replace($recent_chunk['0'], $temp, $table_rows);
@@ -2898,7 +2935,7 @@ class Forum_Core extends Forum
                 $temp = str_replace('{votes}', $val['votes'], $temp);
 
                 $percent = 0;
-                if ($val['votes'] > 0) {
+                if ($val['votes'] > 0 && $total_votes > 0) {
                     $percent = abs($val['votes'] / $total_votes * 100);
                     $num = round(abs($percent / 3));
                     $img .= str_repeat($img_m, $num);
@@ -3098,7 +3135,8 @@ class Forum_Core extends Forum
             } else {
                 if ($mod_query->num_rows() > 0) {
                     foreach ($mod_query->result_array() as $mod) {
-                        if ($mod['mod_member_id'] == $row['author_id'] or $mod['mod_group_id'] == $row['role_id']) {
+                        if ($mod['mod_member_id'] == $row['author_id'] or
+                            ($mod['mod_group_id'] != 0 && in_array($mod['mod_group_id'], $this->_member_role_ids($row['author_id'])))) {
                             $rank_class = 'rankModerator';
                             $rank_title = lang('moderator');
 
@@ -3118,7 +3156,7 @@ class Forum_Core extends Forum
             if ($row['forum_display_edit_date'] == 'y' and ($row['edit_date'] - $row['date']) > 120) {
                 $temp = ee()->TMPL->parse_date_variables($temp, array('edit_date' => $row['edit_date']));
 
-                $temp = str_replace(LD . 'edit_author' . RD, $row['edit_author'], $temp);
+                $temp = str_replace(LD . 'edit_author' . RD, $row['edit_author'] ?? '', $temp);
                 $temp = str_replace(LD . 'edit_author_id' . RD, $row['edit_author_id'], $temp);
                 $temp = str_replace(LD . 'path:edit_author_profile' . RD, $this->profile_path($row['edit_author_id']), $temp);
 
@@ -3269,7 +3307,7 @@ class Forum_Core extends Forum
                 }
 
                 $row['signature'] = ee()->typography->parse_type(
-                    $row['signature'],
+                    $row['signature'] ?? '',
                     array(
                         'text_format' => 'xhtml',
                         'html_format' => 'safe',
@@ -4082,14 +4120,8 @@ class Forum_Core extends Forum
         // As a first step we'll grab the attachment IDs so
         // we can generate the list of attachments later on.
 
-        if (count($this->attachments) == 0 && ee()->input->post('attach') != '') {
-            if (strpos(ee()->input->post('attach'), '|') === false) {
-                $this->attachments[] = ee()->input->post('attach');
-            } else {
-                foreach (explode("|", ee()->input->post('attach')) as $val) {
-                    $this->attachments[] = $val;
-                }
-            }
+        if (count($this->attachments) == 0) {
+            $this->attachments = $this->_posted_attachment_ids();
         }
 
         // Fetch Previous Attachments if editing
@@ -4304,6 +4336,7 @@ class Forum_Core extends Forum
         $str = '';
         $kbs = 0;
         foreach ($this->attachments as $id) {
+            $id = (int) $id;
             $query = ee()->db->query("SELECT filename, filesize, extension FROM exp_forum_attachments WHERE attachment_id = '{$id}'");
 
             if ($query->num_rows() > 0) {
@@ -4360,6 +4393,19 @@ class Forum_Core extends Forum
         $template = str_replace('{notify_checked}', $notify, $template);
 
         return $template;
+    }
+
+    /**
+     * Only super admins can edit or delete another super admin's posts
+     *
+     * @param int $author_id The post's author
+     * @return bool TRUE when the current member may not change the post
+     */
+    protected function _is_super_admin_post($author_id)
+    {
+        return $author_id != ee()->session->userdata('member_id')
+            && ! ee('Permission')->isSuperAdmin()
+            && in_array($author_id, $this->fetch_superadmins());
     }
 
     /**
@@ -4593,17 +4639,7 @@ class Forum_Core extends Forum
         // we look for the $_POST['attach'] variable to see if
         // they have previously attached items
 
-        $attach_ids = array();
-
-        if (ee()->input->post('attach') != '') {
-            if (strpos(ee()->input->post('attach'), '|') === false) {
-                $attach_ids[] = ee()->input->post('attach');
-            } else {
-                foreach (explode("|", ee()->input->post('attach')) as $val) {
-                    $attach_ids[] = $val;
-                }
-            }
-        }
+        $attach_ids = $this->_posted_attachment_ids();
 
         // Are they exceeding the allowed total?
         if ((count($attach_ids) + 1) > $query->row('board_max_attach_perpost')) {
@@ -4850,7 +4886,9 @@ class Forum_Core extends Forum
         $attach_ids = array();
 
         foreach (explode("|", ee()->input->get_post('attach')) as $val) {
-            if ($val != $id) {
+            $val = (int) $val;
+
+            if ($val > 0 && $val != $id) {
                 $attach_ids[] = $val;
             }
         }
@@ -4956,6 +4994,7 @@ class Forum_Core extends Forum
             $fdata['forum_notify_emails_topics'] = $meta[$this->current_id]['forum_notify_emails_topics'];
             $fdata['forum_notify_moderators'] = $meta[$this->current_id]['forum_notify_moderators_replies'];
             $fdata['forum_max_post_chars'] = $meta[$this->current_id]['forum_max_post_chars'];
+            $fdata['topic_id'] = $this->current_id;
             $post_per_page = $meta[$this->current_id]['forum_posts_perpage'];
         } elseif ($this->current_request == 'edittopic') {
             // no tampering
@@ -4975,6 +5014,10 @@ class Forum_Core extends Forum
             // we'll verify that they have the proper permissions
 
             if ($meta[$this->current_id]['author_id'] != ee()->session->userdata('member_id') and ! $this->_mod_permission('can_edit', $meta[$this->current_id]['forum_id'])) {
+                return $this->trigger_error('not_authorized');
+            }
+
+            if ($this->_is_super_admin_post($meta[$this->current_id]['author_id'])) {
                 return $this->trigger_error('not_authorized');
             }
 
@@ -5004,19 +5047,22 @@ class Forum_Core extends Forum
                         return $this->trigger_error('not_authorized');
                     }
 
-                    //  Fetch the Super Admin IDs
-                    $super_admins = $this->fetch_superadmins();
-
-                    if (in_array($meta[$this->current_id]['author_id'], $super_admins) && ! ee('Permission')->isSuperAdmin()) {
-                        //return $this->trigger_error('not_authorized');
+                    if ($this->_is_super_admin_post($meta[$this->current_id]['author_id'])) {
+                        return $this->trigger_error('not_authorized');
                     }
                 }
+            }
+
+            // Replies can't be quoted into a closed topic
+            if ($this->current_request == 'quotereply' && $meta[$this->current_id]['status'] == 'c' && ! ee('Permission')->isSuperAdmin()) {
+                return $this->trigger_error('not_authorized');
             }
 
             $orig_author_id = $meta[$this->current_id]['author_id'];
             $fdata['forum_id'] = $meta[$this->current_id]['forum_id'];
             $fdata['permissions'] = $meta[$this->current_id]['forum_permissions'];
             $fdata['forum_max_post_chars'] = $meta[$this->current_id]['forum_max_post_chars'];
+            $fdata['topic_id'] = $meta[$this->current_id]['topic_id'];
             $post_per_page = $meta[$this->current_id]['forum_posts_perpage'];
         }
 
@@ -5242,7 +5288,15 @@ class Forum_Core extends Forum
                         $data['topic_edit_author'] = ee()->session->userdata['member_id'];
                         $data['topic_edit_date'] = ee()->localize->now;
 
-                        $sql = ee()->db->update_string('exp_forum_topics', $data, array('topic_id' => ee()->input->post('topic_id')));
+                        // Only moderators who can edit may change or remove an existing poll
+                        $poll_locked = ! $this->_mod_permission('can_edit', $fdata['forum_id'])
+                            && ee()->db->where('topic_id', (int) $this->current_id)->count_all_results('forum_polls') > 0;
+
+                        if ($poll_locked) {
+                            unset($data['poll']);
+                        }
+
+                        $sql = ee()->db->update_string('exp_forum_topics', $data, array('topic_id' => (int) $this->current_id));
                         ee()->db->query($sql);
 
                         $data['topic_id'] = $this->current_id;
@@ -5254,10 +5308,10 @@ class Forum_Core extends Forum
                         }
 
                         // Update a poll if we have one
-                        if (isset($_POST['poll_question']) and $_POST['poll_question'] != '' and $announcement == 'n') {
-                            $this->_submit_poll($data['topic_id']);
-                        } else { // Or delete an existing one if needed
-                            if (! isset($_POST['poll_exists'])) {
+                        if (! $poll_locked) {
+                            if (isset($_POST['poll_question']) and $_POST['poll_question'] != '' and $announcement == 'n') {
+                                $this->_submit_poll($data['topic_id']);
+                            } elseif (! isset($_POST['poll_exists'])) { // Or delete an existing one if needed
                                 ee()->db->where('topic_id', $data['topic_id']);
                                 ee()->db->delete('forum_polls');
 
@@ -5278,8 +5332,8 @@ class Forum_Core extends Forum
                     $body = $this->convert_forum_tags(ee()->input->post('body'));
 
                     $data = array(
-                        'topic_id' => ee()->db->escape_str(ee()->input->post('topic_id')),
-                        'forum_id' => ee()->input->post('forum_id'),
+                        'topic_id' => (int) $fdata['topic_id'],
+                        'forum_id' => (int) $fdata['forum_id'],
                         'body' => ee('Security/XSS')->clean($body),
                         'parse_smileys' => (isset($_POST['smileys'])) ? 'y' : 'n'
                     );
@@ -5303,7 +5357,7 @@ class Forum_Core extends Forum
                         $this->_update_topic_stats($data['topic_id']);
 
                         // Update the forum stats
-                        $this->_update_post_stats(ee()->input->post('forum_id'));
+                        $this->_update_post_stats($fdata['forum_id']);
                         $this->_update_global_stats();
 
                         // Update member post total
@@ -5317,7 +5371,7 @@ class Forum_Core extends Forum
                         $page = $this->_fetch_page_number($this->thread_post_total, $post_per_page);
                         $redirect = $this->forum_path('/viewthread/' . $data['topic_id'] . '/' . $page);
                     } else { // Update an existing post
-                        $data['post_id'] = ee()->input->post('post_id');
+                        $data['post_id'] = (int) $this->current_id;
                         $data['post_edit_author'] = ee()->session->userdata['member_id'];
                         $data['post_edit_date'] = ee()->localize->now;
 
@@ -5362,15 +5416,7 @@ class Forum_Core extends Forum
         }
 
         // Is there an attachment to finalize
-        if (ee()->input->post('attach') != '') {
-            if (strpos(ee()->input->post('attach'), '|') === false) {
-                $this->attachments[] = ee()->input->post('attach');
-            } else {
-                foreach (explode("|", ee()->input->post('attach')) as $val) {
-                    $this->attachments[] = $val;
-                }
-            }
-        }
+        $this->attachments = array_merge($this->attachments, $this->_posted_attachment_ids());
 
         if (count($this->attachments) > 0) {
             $topic_id = (isset($data['topic_id']) and $data['topic_id'] > 0) ? $data['topic_id'] : 0;
@@ -5385,7 +5431,10 @@ class Forum_Core extends Forum
                     'is_temp' => 'n'
                 );
 
-                ee()->db->update('forum_attachments', $d, array('attachment_id' => $id));
+                ee()->db->update('forum_attachments', $d, array(
+                    'attachment_id' => (int) $id,
+                    'member_id' => ee()->session->userdata('member_id')
+                ));
             }
         }
 
@@ -5449,26 +5498,27 @@ class Forum_Core extends Forum
         }
 
         // Category Notification Prefs
-        $cmeta = $this->_fetch_forum_metadata($fdata['forum_parent']);
+        $parent_id = (int) ($fdata['forum_parent'] ?? 0);
+        $cmeta = $this->_fetch_forum_metadata($parent_id);
 
         if (false !== $cmeta) {
             if ($this->current_request == 'newtopic') {
-                if ($cmeta[$fdata['forum_parent']]['forum_notify_emails'] != '') {
-                    $notify_addresses .= ',' . $cmeta[$fdata['forum_parent']]['forum_notify_emails'];
+                if ($cmeta[$parent_id]['forum_notify_emails'] != '') {
+                    $notify_addresses .= ',' . $cmeta[$parent_id]['forum_notify_emails'];
                 }
             } else {
-                if ($cmeta[$fdata['forum_parent']]['forum_notify_emails_topics'] != '') {
-                    $notify_addresses .= ',' . $cmeta[$fdata['forum_parent']]['forum_notify_emails_topics'];
+                if ($cmeta[$parent_id]['forum_notify_emails_topics'] != '') {
+                    $notify_addresses .= ',' . $cmeta[$parent_id]['forum_notify_emails_topics'];
                 }
             }
         }
 
         // Fetch moderator addresses
         if ((isset($fdata['forum_notify_moderators']) && $fdata['forum_notify_moderators'] == 'y') or
-            ($this->current_request == 'newtopic' && $cmeta[$fdata['forum_parent']]['forum_notify_moderators_topics'] == 'y') or
-            ($this->current_request != 'newtopic' && $cmeta[$fdata['forum_parent']]['forum_notify_moderators_replies'] == 'y')
+            ($this->current_request == 'newtopic' && ($cmeta[$parent_id]['forum_notify_moderators_topics'] ?? 'n') == 'y') or
+            ($this->current_request != 'newtopic' && ($cmeta[$parent_id]['forum_notify_moderators_replies'] ?? 'n') == 'y')
             ) {
-            $forum = ee('Model')->get('ee:Forum', $fdata['forum_id'])->first();
+            $forum = ee('Model')->get('forum:Forum', $fdata['forum_id'])->first();
             $notify_addresses .= $forum->getModeratorEmailString();
         }
 
@@ -5687,6 +5737,16 @@ class Forum_Core extends Forum
         $answers = array();
         $total_votes = 0;
 
+        // Vote counts can only be set by moderators
+        $topic_id = (int) $topic_id;
+        $forum_id = ee()->db->select('forum_id')->where('topic_id', $topic_id)->get('forum_topics')->row('forum_id');
+        $can_edit_votes = $this->_mod_permission('can_edit', $forum_id);
+
+        // Only moderators who can edit may change an existing poll
+        if (! $can_edit_votes && ee()->db->where('topic_id', $topic_id)->count_all_results('forum_polls') > 0) {
+            return;
+        }
+
         foreach ($_POST['option'] as $key => $val) {
             $val = trim($val);
 
@@ -5695,8 +5755,7 @@ class Forum_Core extends Forum
             }
 
             $temp['answer'] = ee('Security/XSS')->clean($val);
-            $temp['votes'] = (isset($_POST['votes'][$key]) and is_numeric($_POST['votes'][$key])) ? $_POST['votes'][$key] : 0;
-
+            $temp['votes'] = ($can_edit_votes and isset($_POST['votes'][$key]) and is_numeric($_POST['votes'][$key])) ? (int) $_POST['votes'][$key] : 0;
             $answers[] = $temp;
 
             $total_votes = $temp['votes'] + $total_votes;
@@ -5838,9 +5897,9 @@ class Forum_Core extends Forum
 
         // Fetch the forum_id
         if ($type == 'post') {
-            $query = ee()->db->query("SELECT topic_id, forum_id, post_id, author_id FROM exp_forum_posts WHERE post_id = '{$post_id}'");
+            $query = ee()->db->query("SELECT topic_id, forum_id, post_id, author_id FROM exp_forum_posts WHERE post_id = '{$post_id}' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
         } else {
-            $query = ee()->db->query("SELECT topic_id, forum_id, author_id FROM exp_forum_topics WHERE topic_id = '{$post_id}'");
+            $query = ee()->db->query("SELECT topic_id, forum_id, author_id FROM exp_forum_topics WHERE topic_id = '{$post_id}' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
         }
 
         // No result?  Smack em'
@@ -5854,7 +5913,7 @@ class Forum_Core extends Forum
         }
 
         // Is the user allowed to delete?
-        if (! $this->_mod_permission('can_delete', $forum_id)) {
+        if (! $this->_mod_permission('can_delete', $forum_id) or $this->_is_super_admin_post($author_id)) {
             return ee()->output->show_user_error('general', array(lang('not_authorized')));
         }
 
@@ -5923,7 +5982,7 @@ class Forum_Core extends Forum
         }
 
         // Fetch the forum_id and status
-        $query = ee()->db->query("SELECT status, forum_id, announcement FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str($_GET['topic_id']) . "'");
+        $query = ee()->db->query("SELECT status, forum_id, announcement FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str($_GET['topic_id']) . "' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
 
         if ($query->num_rows() == 0) {
             return ee()->output->show_user_error('general', array(lang('not_authorized')));
@@ -6022,8 +6081,11 @@ class Forum_Core extends Forum
             return ee()->output->show_user_error('general', array(lang('not_authorized')));
         }
 
+        $topic_id = (int) $topic_id;
+        $forum_id = (int) $forum_id;
+
         // Fetch the topic title
-        $query = ee()->db->query("SELECT title, forum_id, author_id FROM exp_forum_topics WHERE topic_id = '{$topic_id}'");
+        $query = ee()->db->query("SELECT title, forum_id, author_id FROM exp_forum_topics WHERE topic_id = '{$topic_id}' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
 
         if ($query->num_rows() == 0) {
             return ee()->output->show_user_error('general', array(lang('not_authorized')));
@@ -6036,15 +6098,26 @@ class Forum_Core extends Forum
             return ee()->output->show_user_error('general', array(lang('not_authorized')));
         }
 
+        // Topics can only be moved to a forum on this board, not to a category
+        $target = ee()->db->select('forum_id')
+            ->where('forum_id', $forum_id)
+            ->where('forum_is_cat', 'n')
+            ->where('board_id', (int) $this->fetch_pref('board_id'))
+            ->get('forums');
+
+        if ($target->num_rows() == 0) {
+            return ee()->output->show_user_error('general', array(lang('not_authorized')));
+        }
+
         // Move it!
-        $title = (ee()->input->get_post('title') == '') ? $query->row('title') : ee()->db->escape_str(ee()->input->get_post('title'));
+        $title = (ee()->input->get_post('title') == '') ? $query->row('title') : ee()->input->get_post('title');
         $title = $this->_convert_special_chars($title);
 
-        if (ee()->input->get_post('redirect')) {
-            ee()->db->query("UPDATE exp_forum_topics SET forum_id = '{$forum_id}', moved_forum_id = '" . $query->row('forum_id') . "', title = '{$title}' WHERE topic_id = '{$topic_id}' ");
-        } else {
-            ee()->db->query("UPDATE exp_forum_topics SET forum_id = '{$forum_id}',  moved_forum_id = '0', title = '{$title}' WHERE topic_id = '{$topic_id}' ");
-        }
+        ee()->db->where('topic_id', $topic_id)->update('forum_topics', array(
+            'forum_id' => $forum_id,
+            'moved_forum_id' => ee()->input->get_post('redirect') ? $query->row('forum_id') : 0,
+            'title' => $title
+        ));
 
         ee()->db->query("UPDATE exp_forum_posts SET forum_id = '{$forum_id}' WHERE topic_id = '{$topic_id}'");
 
@@ -6153,7 +6226,7 @@ class Forum_Core extends Forum
         }
 
         // Fetch the post data
-        $query = ee()->db->query("SELECT * FROM exp_forum_posts WHERE post_id = '" . ee()->db->escape_str(ee()->input->post('post_id')) . "'");
+        $query = ee()->db->query("SELECT * FROM exp_forum_posts WHERE post_id = '" . ee()->db->escape_str(ee()->input->post('post_id')) . "' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
 
         // No result?  Smack em'
         if ($query->num_rows() == 0) {
@@ -6188,7 +6261,7 @@ class Forum_Core extends Forum
             return ee()->output->show_user_error('general', array(lang('move_reply_requires_id')));
         }
 
-        $tquery = ee()->db->query("SELECT topic_id, forum_id, title FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str($new_topic_id) . "'");
+        $tquery = ee()->db->query("SELECT topic_id, forum_id, title FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str($new_topic_id) . "' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
 
         if ($tquery->num_rows() == 0) {
             return ee()->output->show_user_error('general', array(lang('not_authorized')));
@@ -6294,14 +6367,12 @@ class Forum_Core extends Forum
 
         $topic_id = (int) $topic_id;
 
-        // Do we have a valid topic ID?
-        $query = ee()->db->query("SELECT title FROM exp_forum_topics WHERE topic_id = '{$topic_id}'");
-
-        if ($query->num_rows() == 0) {
-            return $this->trigger_error();
+        if (! $this->_can_view_topic($topic_id)) {
+            return $this->trigger_error('not_authorized');
         }
 
-        $title = $this->_convert_special_chars($query->row('title'));
+        $meta = $this->_fetch_topic_metadata($topic_id);
+        $title = $this->_convert_special_chars($meta[$topic_id]['title']);
 
         $query = ee()->db->query("SELECT COUNT(*) AS count FROM exp_forum_subscriptions WHERE topic_id = '{$topic_id}' AND member_id = '" . ee()->session->userdata('member_id') . "'");
 
@@ -6345,13 +6416,19 @@ class Forum_Core extends Forum
             return $this->trigger_error();
         }
 
-        $title = $this->_convert_special_chars($query->row('title'));
-
         ee()->db->query("DELETE FROM exp_forum_subscriptions WHERE topic_id = '{$topic_id}' AND member_id = '" . ee()->session->userdata('member_id') . "'");
+
+        // Members can leave topics they can no longer see, but only see the
+        // title of ones they can
+        $content = lang('you_have_been_unsubscribed');
+
+        if ($this->_can_view_topic($topic_id)) {
+            $content .= '<br /><br /><b>' . $this->_convert_special_chars($query->row('title')) . '</b>';
+        }
 
         $data = array('title' => lang('thank_you'),
             'heading' => lang('thank_you'),
-            'content' => lang('you_have_been_unsubscribed') . '<br /><br /><b>' . $title . '</b>',
+            'content' => $content,
             'redirect' => $this->forum_path('/viewthread/' . $topic_id . '/'),
             'rate' => 3,
             'link' => array($this->forum_path('/viewthread/' . $topic_id . '/'), '')
@@ -6438,11 +6515,13 @@ class Forum_Core extends Forum
         $this->form_actions['forum:do_merge']['forum_path'] = $this->forum_path();
         $this->form_actions['forum:do_merge']['topic_id'] = $topic_id;
 
+        ee()->load->helper('form');
+
         // Build the message
         $str = $this->var_swap(
             $this->load_element('merge_interface'),
             array(
-                'title' => $title
+                'title' => $this->convert_forum_tags(ee()->functions->encode_ee_tags(form_prep($title), true))
             )
         );
 
@@ -6465,7 +6544,7 @@ class Forum_Core extends Forum
         }
 
         // Fetch the topic data
-        $query = ee()->db->query("SELECT * FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str(ee()->input->post('topic_id')) . "'");
+        $query = ee()->db->query("SELECT * FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str(ee()->input->post('topic_id')) . "' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
 
         // No result?  Smack em'
         if ($query->num_rows() == 0) {
@@ -6507,10 +6586,10 @@ class Forum_Core extends Forum
         // Which topic is the earliest?
         // At this point we need to determine which topic of the two being merged came first.
         // We will take the later of the two topics and turn it into a post.
-        $result = ee()->db->query("SELECT topic_id, forum_id, topic_date, forum_id FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str($merge_id) . "'");
+        $result = ee()->db->query("SELECT topic_id, forum_id, topic_date, forum_id FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str($merge_id) . "' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
 
         // No result?  Scold them...
-        if ($result->num_rows() == 0) {
+        if ($result->num_rows() == 0 or ! $this->_mod_permission('can_merge', $result->row('forum_id'))) {
             return ee()->output->show_user_error('general', array(lang('not_authorized')));
         }
 
@@ -6671,16 +6750,27 @@ class Forum_Core extends Forum
 
         // Is the user allowed to split?
         $old_topic_id = ee()->input->post('topic_id');
-        $query = ee()->db->query("SELECT forum_id, title FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str($old_topic_id) . "'");
+        $query = ee()->db->query("SELECT forum_id, title FROM exp_forum_topics WHERE topic_id = '" . ee()->db->escape_str($old_topic_id) . "' AND board_id = '" . (int) $this->fetch_pref('board_id') . "'");
 
         if ($query->num_rows() == 0) {
             return $this->trigger_error();
         }
 
         $old_forum_id = $query->row('forum_id') ;
-        $new_forum_id = ee()->input->post('forum_id');
+        $new_forum_id = (int) ee()->input->post('forum_id');
 
         if (! $this->_mod_permission('can_split', $old_forum_id) or ! $this->_mod_permission('can_split', $new_forum_id)) {
+            return $this->trigger_error('can_not_split');
+        }
+
+        // The new topic can only go in a forum on this board, not in a category
+        $target = ee()->db->select('forum_id')
+            ->where('forum_id', $new_forum_id)
+            ->where('forum_is_cat', 'n')
+            ->where('board_id', (int) $this->fetch_pref('board_id'))
+            ->get('forums');
+
+        if ($target->num_rows() == 0) {
             return $this->trigger_error('can_not_split');
         }
 
@@ -6701,6 +6791,7 @@ class Forum_Core extends Forum
 
         $query = ee()->db->select('post_id, post_date, author_id')
             ->where_in('post_id', $_POST['post_id'])
+            ->where('topic_id', (int) $old_topic_id)
             ->order_by('post_date', 'asc')
             ->get('forum_posts');
 
@@ -6844,7 +6935,10 @@ class Forum_Core extends Forum
         }
 
         // Allowed to Report?
-        $meta = $this->_fetch_forum_metadata($forum_id);
+        if (false === ($meta = $this->_fetch_forum_metadata($forum_id))) {
+            return $this->trigger_error('not_authorized');
+        }
+
         $perms = unserialize(stripslashes($meta[$forum_id]['forum_permissions']));
 
         if (! $this->_permission('can_report', $perms)) {
@@ -6863,7 +6957,6 @@ class Forum_Core extends Forum
 
         // Set up redirect
         $this->form_actions['forum:do_report']['RET'] = $this->forum_path('/viewthread/' . $topic_id . '/');
-        $this->form_actions['forum:do_report']['forum_path'] = $this->forum_path();
         $this->form_actions['forum:do_report']['forum_id'] = $forum_id;
         $this->form_actions['forum:do_report']['post_id'] = $this->current_id;
         $this->form_actions['forum:do_report']['is_topic'] = ($is_topic) ? 'y' : 'n';
@@ -6900,7 +6993,7 @@ class Forum_Core extends Forum
                     )
                 ),
                 'author' => $author,
-                'title' => ($is_topic and isset($title)) ? $title : '',
+                'title' => ($is_topic and isset($title)) ? $this->_convert_special_chars($title) : '',
                 'reporter_name' => ee()->session->userdata['screen_name'],
                 'path:reporter_profile' => $this->profile_path(ee()->session->userdata['member_id']),
                 'path:post' => $this->forum_path('/' . (($is_topic) ? 'viewtopic' : 'viewreply') . "/{$this->current_id}/")
@@ -6915,7 +7008,7 @@ class Forum_Core extends Forum
      */
     public function do_report()
     {
-        $hidden = array('RET', 'forum_id', 'forum_path', 'post_id', 'is_topic');
+        $hidden = array('RET', 'forum_id', 'post_id', 'is_topic');
 
         foreach ($hidden as $val) {
             if (! ($$val = ee()->input->post($val))) {
@@ -6931,7 +7024,10 @@ class Forum_Core extends Forum
         }
 
         // Allowed to Report?
-        $meta = $this->_fetch_forum_metadata($forum_id);
+        if (false === ($meta = $this->_fetch_forum_metadata($forum_id))) {
+            return $this->trigger_error('not_authorized');
+        }
+
         $perms = unserialize(stripslashes($meta[$forum_id]['forum_permissions']));
 
         if (! $this->_permission('can_report', $perms)) {
@@ -6947,7 +7043,7 @@ class Forum_Core extends Forum
 
         $reason_text = '';
 
-        foreach ($reason as $val) {
+        foreach ((array) $reason as $val) {
             $reason_text .= ($val !== false) ? lang($val) . "\n" : '';
         }
 
@@ -6961,6 +7057,11 @@ class Forum_Core extends Forum
         }
 
         if ($query->num_rows() == 0) {
+            return ee()->output->show_user_error('general', array(lang('not_authorized')));
+        }
+
+        // The permissions checked above have to be for the forum the post is in
+        if ($query->row('forum_id') != $forum_id) {
             return ee()->output->show_user_error('general', array(lang('not_authorized')));
         }
 
@@ -6986,7 +7087,7 @@ class Forum_Core extends Forum
         // Load up email addresses
         $addresses = array();
 
-        $forum = ee('Model')->get('ee:Forum', $fdata['forum_id'])->first();
+        $forum = ee('Model')->get('forum:Forum', $forum_id)->first();
         $addresses = explode(',', $forum->getModeratorEmailString());
         $addresses = array_unique($addresses);
 
@@ -6999,7 +7100,7 @@ class Forum_Core extends Forum
             'body' => ee('Security/XSS')->clean($body),
             'reasons' => $reason_text,
             'notes' => (ee()->input->post('notes')) ? ee('Security/XSS')->clean($_POST['notes']) : '',
-            'post_url' => ($is_topic) ? "{$forum_path}viewthread/{$post_id}/" : "{$forum_path}viewreply/{$post_id}/"
+            'post_url' => $this->forum_path('/' . (($is_topic) ? 'viewthread' : 'viewreply') . "/{$post_id}/")
         );
 
         $template = ee()->functions->fetch_email_template('forum_report_notification');
@@ -7067,7 +7168,7 @@ class Forum_Core extends Forum
         $template = $this->var_swap(
             $this->load_element('user_banning_warning'),
             array(
-                'name' => $this->_convert_special_chars($query->row('screen_name')),
+                'name' => $this->_convert_special_chars($member->screen_name),
                 'form_declaration' => $form
             )
         );
@@ -7384,7 +7485,7 @@ class Forum_Core extends Forum
             }
 
             if ($back != '') {
-                $names = substr($names, 0, - $back);
+                $names = substr($names, 0, - (int) $back);
             }
 
             $str = str_replace($match['0'], $names, $str);
@@ -7441,7 +7542,7 @@ class Forum_Core extends Forum
         }
 
         if (preg_match("/\{member_names.+?backspace=[\"|'](.+?)[\"|']/", $str, $backspace)) {
-            $names = substr($names, 0, - $backspace['1']);
+            $names = substr($names, 0, - (int) $backspace['1']);
         }
 
         $str = preg_replace("/\{member_names.*?\}.*?\{\/member_names\}/s", $names, $str);
@@ -7656,7 +7757,7 @@ class Forum_Core extends Forum
 
         // Flood control
 
-        if (ee()->session->userdata['search_flood_control'] > 0 and ! ee('Permission')->isSuperAdmin()) {
+        if (! empty(ee()->session->userdata['search_flood_control']) and ! ee('Permission')->isSuperAdmin()) {
             $cutoff = time() - ee()->session->userdata['search_flood_control'];
 
             $sql = "SELECT search_id FROM exp_forum_search WHERE search_date > '{$cutoff}' AND ";
@@ -8341,7 +8442,7 @@ class Forum_Core extends Forum
         $per_page_query = ee()->db->get('forum_boards');
 
         // Note: yes this could be a ternary, but it'd be hideous
-        if ($per_page_query->num_rows() > 0 and $per_page_query->row('board_topics_perpage') != '') {
+        if ($per_page_query->num_rows() > 0 and $per_page_query->row('board_topics_perpage') > 0) {
             $topic_limit = $per_page_query->row('board_topics_perpage');
         } else {
             $topic_limit = 20;
@@ -8474,7 +8575,7 @@ class Forum_Core extends Forum
 
             // Do we need small pagination links?
             $tquery = ee()->db->query("SELECT forum_id, forum_posts_perpage, forum_name FROM exp_forums WHERE forum_id = '{$row['forum_id']}'");
-            $thread_limit = ($tquery->num_rows() == 0) ? 20 : $tquery->row('forum_posts_perpage') ;
+            $thread_limit = ($tquery->num_rows() == 0 or $tquery->row('forum_posts_perpage') == 0) ? 15 : $tquery->row('forum_posts_perpage');
 
             $total_posts = $row['thread_total'] - 1;
 
@@ -8876,7 +8977,7 @@ class Forum_Core extends Forum
         $i = 0;
 
         foreach ($qry->result_array() as $row) {
-            $row['forum_permissions'] = unserialize(stripslashes($row['forum_permissions']));
+            $row['forum_permissions'] = empty($row['forum_permissions']) ? array() : unserialize(stripslashes($row['forum_permissions']));
 
             if ($row['forum_status'] == 'c' and ! $this->_permission('can_view_hidden', $row['forum_permissions'])) {
                 continue;
@@ -8901,14 +9002,14 @@ class Forum_Core extends Forum
             $temp = str_replace('{title}', $title, $temp);
             $temp = str_replace('{replies}', $row['thread_total'] - 1, $temp);
             $temp = str_replace('{views}', $row['thread_views'], $temp);
-            $temp = str_replace('{author}', $this->_convert_special_chars($member_name[$row['author_id']]), $temp);
+            $temp = str_replace('{author}', $this->_convert_special_chars($member_name[$row['author_id']] ?? ''), $temp);
             $temp = str_replace('{path:member_profile}', $this->profile_path($row['author_id']), $temp);
             $temp = str_replace('{path:view_thread}', $this->forum_path('/viewthread/' . $row['topic_id'] . '/'), $temp);
 
             $temp = str_replace('{forum_name}', $row['forum_name'], $temp);
             $temp = str_replace('{path:viewforum}', $this->forum_path('viewforum/' . $row['forum_id']), $temp);
             $temp = str_replace('{path:last_poster_profile}', $this->profile_path($row['last_post_author_id']), $temp);
-            $temp = str_replace('{last_poster}', $this->_convert_special_chars($member_name[$row['last_post_author_id']]), $temp);
+            $temp = str_replace('{last_poster}', $this->_convert_special_chars($member_name[$row['last_post_author_id']] ?? ''), $temp);
 
             if (isset($excerpt_match)) {
                 if (! isset($excerpts[$row['topic_id']])) {
@@ -9011,7 +9112,7 @@ class Forum_Core extends Forum
 
         $i = 0;
         foreach ($qry->result_array() as $row) {
-            $row['forum_permissions'] = unserialize(stripslashes($row['forum_permissions']));
+            $row['forum_permissions'] = empty($row['forum_permissions']) ? array() : unserialize(stripslashes($row['forum_permissions']));
 
             if ($row['forum_status'] == 'c' and ! $this->_permission('can_view_hidden', $row['forum_permissions'])) {
                 continue;
@@ -9037,13 +9138,13 @@ class Forum_Core extends Forum
             $temp = str_replace('{replies}', $row['thread_total'] - 1, $temp);
             $temp = str_replace('{views}', $row['thread_views'], $temp);
             $temp = str_replace('{path:member_profile}', $this->profile_path($row['author_id']), $temp);
-            $temp = str_replace('{author}', $this->_convert_special_chars($member_name[$row['author_id']]), $temp);
+            $temp = str_replace('{author}', $this->_convert_special_chars($member_name[$row['author_id']] ?? ''), $temp);
             $temp = str_replace('{path:view_thread}', $this->forum_path('/viewthread/' . $row['topic_id'] . '/'), $temp);
 
             $temp = str_replace('{forum_name}', $row['forum_name'], $temp);
             $temp = str_replace('{path:viewforum}', $this->forum_path('viewforum/' . $row['forum_id']), $temp);
             $temp = str_replace('{path:last_poster_profile}', $this->profile_path($row['last_post_author_id']), $temp);
-            $temp = str_replace('{last_poster}', $this->_convert_special_chars($member_name[$row['last_post_author_id']]), $temp);
+            $temp = str_replace('{last_poster}', $this->_convert_special_chars($member_name[$row['last_post_author_id']] ?? ''), $temp);
 
             // Fetch Last Post Excerpt
             if (isset($excerpt_match)) {
@@ -9294,7 +9395,7 @@ class Forum_Core extends Forum
         $str = '';
 
         foreach ($query->result_array() as $row) {
-            $row['forum_permissions'] = unserialize(stripslashes($row['forum_permissions']));
+            $row['forum_permissions'] = empty($row['forum_permissions']) ? array() : unserialize(stripslashes($row['forum_permissions']));
 
             if ($row['forum_status'] == 'c' and ! $this->_permission('can_view_hidden', $row['forum_permissions'])) {
                 continue;
@@ -9332,12 +9433,12 @@ class Forum_Core extends Forum
 
                 // parse {author}
                 if ($key == 'author') {
-                    $tagdata = ee()->TMPL->swap_var_single($key, $member_name[$row['author_id']], $tagdata);
+                    $tagdata = ee()->TMPL->swap_var_single($key, $member_name[$row['author_id']] ?? '', $tagdata);
                 }
 
                 // parse {last_author}
                 if ($key == 'last_author') {
-                    $tagdata = ee()->TMPL->swap_var_single($key, $member_name[$row['last_post_author_id']], $tagdata);
+                    $tagdata = ee()->TMPL->swap_var_single($key, $member_name[$row['last_post_author_id']] ?? '', $tagdata);
                 }
 
                 // parse {views}
@@ -9453,6 +9554,128 @@ class Forum_Core extends Forum
         }
 
         return $str;
+    }
+
+    /**
+     * Attachment IDs posted with a submission form, as "1|2|3"
+     *
+     * @return array
+     */
+    protected function _posted_attachment_ids()
+    {
+        $ids = array();
+
+        foreach (explode('|', (string) ee()->input->post('attach')) as $id) {
+            $id = (int) $id;
+
+            if ($id > 0) {
+                $ids[] = $id;
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Can the current user view this topic?
+     *
+     * @param int $topic_id
+     * @return bool
+     */
+    protected function _can_view_topic($topic_id)
+    {
+        if (false === ($meta = $this->_fetch_topic_metadata($topic_id))) {
+            return false;
+        }
+
+        $perms = $meta[$topic_id]['forum_permissions'];
+        $perms = empty($perms) ? array() : unserialize(stripslashes($perms));
+
+        if (! $this->_permission('can_view_forum', $perms) or ! $this->_permission('can_view_topics', $perms)) {
+            return false;
+        }
+
+        if ($meta[$topic_id]['forum_status'] == 'c' && ! $this->_permission('can_view_hidden', $perms)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Permissions a member needs, all of them, to see a forum's feed
+     *
+     * @param array $forum The forum's row, with unserialized permissions
+     * @param array|null $category The row of the forum's category, if it has one
+     * @return array Role lists, such as '|1|5|'
+     */
+    protected function _feed_required_permissions($forum, $category)
+    {
+        $required = array();
+        $keys = array('can_view_forum', 'can_view_topics');
+
+        if ($forum['forum_status'] == 'c') {
+            $keys[] = 'can_view_hidden';
+        }
+
+        foreach ($keys as $key) {
+            $required[] = $forum['forum_permissions'][$key] ?? '';
+        }
+
+        if ($category !== null) {
+            $required[] = $category['forum_permissions']['can_view_forum'] ?? '';
+
+            if ($category['forum_status'] == 'c') {
+                $required[] = $category['forum_permissions']['can_view_hidden'] ?? '';
+            }
+        }
+
+        return $required;
+    }
+
+    /**
+     * HTTP Basic authentication for a feed
+     *
+     * The member must have, among all of their roles, one role in each of the
+     * required permission lists; different roles may meet different lists.
+     * Each list is checked with EE's own HTTP Basic login, which lets a member
+     * in when any one of their roles is allowed. Sends a 401 and exits if the
+     * login fails or a list isn't met.
+     *
+     * @param array $required Role lists, such as '|1|5|'
+     * @return bool TRUE when authenticated
+     */
+    protected function _feed_http_authenticate($required)
+    {
+        $all_roles = null;
+
+        foreach ($required as $permissions) {
+            $allowed_roles = array_values(array_filter(explode('|', $permissions), 'strlen'));
+            sort($allowed_roles);
+
+            // The login is the same for every forum in the feed, so only check
+            // it once for each list
+            $key = implode('|', $allowed_roles);
+
+            if (isset($this->feed_http_auth_cache[$key])) {
+                continue;
+            }
+
+            // The auth library takes the roles that are NOT allowed
+            if ($all_roles === null) {
+                $all_roles = ee('Model')->get('Role')->all()->pluck('role_id');
+            }
+
+            $not_allowed = array_values(array_diff($all_roles, $allowed_roles));
+
+            ee()->load->library('auth');
+            $this->feed_http_auth_cache[$key] = ee()->auth->authenticate_http_basic(
+                $not_allowed,
+                $this->realm
+            );
+        }
+
+        return true;
     }
 
     /**

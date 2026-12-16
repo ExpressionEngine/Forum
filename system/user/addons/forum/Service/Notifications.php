@@ -60,12 +60,14 @@ class Notifications
         // from notification preferences: Board, Forum, and Forum parent ("category" Forum)
         $notify_email_str = '';
 
+        // The forum and category columns are named the opposite way round to
+        // the board's: forum_notify_emails holds the new topic recipients
         if ($reply) {
             $notify_email_str .= $topic->Board->board_notify_emails;
-            $notify_email_str .= ',' . $topic->Forum->forum_notify_emails;
+            $notify_email_str .= ',' . $topic->Forum->forum_notify_emails_topics;
         } else {
             $notify_email_str .= $topic->Board->board_notify_emails_topics;
-            $notify_email_str .= ',' . $topic->Forum->forum_notify_emails_topics;
+            $notify_email_str .= ',' . $topic->Forum->forum_notify_emails;
         }
 
         $notify_moderators_topics = $topic->Forum->forum_notify_moderators_topics;
@@ -74,13 +76,13 @@ class Notifications
         $category = $topic->Forum->Category;
 
         if ($category) {
-            $notify_moderators_topics = $category->forum_notify_moderators_topics or $notify_moderators_topics;
-            $notify_moderators_replies = $category->forum_notify_moderators_replies or $notify_moderators_replies;
+            $notify_moderators_topics = $category->forum_notify_moderators_topics || $notify_moderators_topics;
+            $notify_moderators_replies = $category->forum_notify_moderators_replies || $notify_moderators_replies;
 
             if ($reply) {
-                $notify_email_str .= ',' . $category->forum_notify_emails;
-            } else {
                 $notify_email_str .= ',' . $category->forum_notify_emails_topics;
+            } else {
+                $notify_email_str .= ',' . $category->forum_notify_emails;
             }
         }
 
@@ -89,8 +91,7 @@ class Notifications
                 ($reply && $notify_moderators_replies) or
                 (! $reply && $notify_moderators_topics)
             ) {
-            $forum = ee('Model')->get('ee:Forum', $topic->forum_id)->first();
-            $notify_email_str .= $forum->getModeratorEmailString();
+            $notify_email_str .= $topic->Forum->getModeratorEmailString();
         }
 
         $addresses = array_unique($this->commaDelimToArray($notify_email_str));
@@ -127,6 +128,11 @@ class Notifications
         }
 
         foreach ($query->result() as $row) {
+            // Skip subscriptions whose member no longer exists
+            if (empty($row->email)) {
+                continue;
+            }
+
             if ($row->smart_notifications == 'y' and $row->notification_sent == 'y') {
                 continue;
             }
