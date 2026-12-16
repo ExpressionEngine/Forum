@@ -895,6 +895,8 @@ class Forum_Core extends Forum
             return false;
         }
 
+        $forum_id = (int) $forum_id;
+
         // Fetch the forum's moderator entries for this member and all of their
         // roles once. A member may be a moderator in their own name and through
         // several roles, each with different rights: every entry is kept
@@ -5859,7 +5861,13 @@ class Forum_Core extends Forum
 
         // Vote counts can only be set by moderators
         $topic_id = (int) $topic_id;
-        $forum_id = ee()->db->select('forum_id')->where('topic_id', $topic_id)->get('forum_topics')->row('forum_id');
+        $topic_query = ee()->db->select('forum_id')->where('topic_id', $topic_id)->get('forum_topics');
+
+        if ($topic_query->num_rows() === 0) {
+            return;
+        }
+
+        $forum_id = (int) $topic_query->row('forum_id');
         $can_edit_votes = $this->_mod_permission('can_edit', $forum_id);
 
         // Only moderators who can edit may change an existing poll
