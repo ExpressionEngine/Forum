@@ -29,6 +29,11 @@ class Notifications
     protected $variables = array();
 
     /**
+     * @var array
+     */
+    protected $sent = array();
+
+    /**
      * Constructor
      *
      * @param object $topic ExpressionEngine\Addons\Forum\Model\Topic
@@ -204,10 +209,12 @@ class Notifications
      */
     private function getForumUrl($topic)
     {
-        static $url;
+        static $urls = array();
 
-        if ($url) {
-            return $url;
+        $board_id = (int) $topic->board_id;
+
+        if (isset($urls[$board_id])) {
+            return $urls[$board_id];
         }
 
         if (ee()->config->item('use_forum_url') == 'y') {
@@ -218,7 +225,7 @@ class Notifications
 
         $overrides = ee()->config->get_cached_site_prefs($topic->Board->board_site_id);
 
-        return $url = parse_config_variables($url, $overrides);
+        return $urls[$board_id] = rtrim(parse_config_variables($url, $overrides), '/');
     }
 
     /**
@@ -301,11 +308,6 @@ class Notifications
      */
     private function send($template, $to, $replyto)
     {
-        // keep track of all notifications sent, prevent both admin and user notifications
-        // from being sent to the same person, as well as potential duplicates if for some
-        // reason there are duplicate addresses in the $to array
-        static $sent = array();
-
         ee()->load->library('email');
         ee()->load->helper('text');
 
@@ -313,7 +315,7 @@ class Notifications
         $message = ee()->functions->var_swap($template['data'], $this->variables);
 
         foreach ($to as $address) {
-            if (in_array($address['email'], $sent)) {
+            if (in_array($address['email'], $this->sent)) {
                 continue;
             }
 
@@ -333,7 +335,7 @@ class Notifications
             ee()->email->message(entities_to_ascii($body));
             ee()->email->send();
 
-            $sent[] = $address['email'];
+            $this->sent[] = $address['email'];
         }
     }
 }
