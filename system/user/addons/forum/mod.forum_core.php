@@ -563,8 +563,25 @@ class Forum_Core extends Forum
             }
         }
 
-        // Unserialize the permissions
-        $perms = unserialize(stripslashes($meta[$this->current_id]['forum_permissions']));
+        // Unserialize the permissions. For board-wide announcements opened from
+        // another forum, check the viewing forum's permissions instead of the
+        // source forum's so readers can open announcements linked there.
+        $perm_meta = $meta[$this->current_id];
+
+        if ($this->current_request == 'viewannounce'
+            && $perm_meta['announcement'] == 'a'
+            && is_numeric($this->announce_id)
+            && (int) $this->announce_id > 0
+        ) {
+            $ann_forum_id = (int) $this->announce_id;
+            $ann_meta = $this->_fetch_forum_metadata($ann_forum_id);
+
+            if ($ann_meta !== false && $ann_meta[$ann_forum_id]['forum_is_cat'] == 'n') {
+                $perm_meta = $ann_meta[$ann_forum_id];
+            }
+        }
+
+        $perms = unserialize(stripslashes($perm_meta['forum_permissions']));
 
         // Can the forum be viewed?
         if (! $this->_permission('can_view_forum', $perms)) {
@@ -573,7 +590,7 @@ class Forum_Core extends Forum
 
         // Can hidden forum be viewed?
         // c = hidden
-        if (! $this->_permission('can_view_hidden', $perms) and $meta[$this->current_id]['forum_status'] == 'c') {
+        if (! $this->_permission('can_view_hidden', $perms) and $perm_meta['forum_status'] == 'c') {
             return $this->trigger_error('can_not_view_forum');
         }
 
@@ -872,7 +889,19 @@ class Forum_Core extends Forum
             return false;
         }
 
-        foreach (explode('|', $permission_array[$item]) as $role_id) {
+        $allowed_roles = array_values(array_filter(explode('|', $permission_array[$item]), 'strlen'));
+
+        if (empty($allowed_roles)) {
+            return false;
+        }
+
+        $member_id = ee()->session->userdata('member_id');
+
+        if ($member_id != 0) {
+            return count(array_intersect($this->_member_role_ids($member_id), $allowed_roles)) > 0;
+        }
+
+        foreach ($allowed_roles as $role_id) {
             if (ee('Permission')->hasRole($role_id)) {
                 return true;
             }
