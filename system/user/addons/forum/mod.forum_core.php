@@ -6696,13 +6696,16 @@ class Forum_Core extends Forum
         $this->form_actions['forum:do_merge']['forum_path'] = $this->forum_path();
         $this->form_actions['forum:do_merge']['topic_id'] = $topic_id;
 
-        ee()->load->helper('form');
-
         // Build the message
         $str = $this->var_swap(
             $this->load_element('merge_interface'),
             array(
-                'title' => $this->convert_forum_tags(ee()->functions->encode_ee_tags(form_prep($title), true))
+                'title' => $this->convert_forum_tags(
+                    ee()->functions->encode_ee_tags(
+                        htmlspecialchars((string) $title, ENT_QUOTES, 'UTF-8', false),
+                        true
+                    )
+                )
             )
         );
 
