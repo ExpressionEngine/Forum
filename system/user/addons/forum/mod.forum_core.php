@@ -277,9 +277,9 @@ class Forum_Core extends Forum
 								t.author_id, t.status, t.sticky, t.announcement, t.title, t.body,
 								t.topic_id, t.topic_date, m.screen_name');
 
-        ee()->db->from(array('forums f', 'forum_topics t', 'members m'));
-        ee()->db->where('f.forum_id', 't.forum_id', false);
-        ee()->db->where('t.author_id', 'm.member_id', false);
+        ee()->db->from('forum_topics t');
+        ee()->db->join('forums f', 'f.forum_id = t.forum_id');
+        ee()->db->join('members m', 'm.member_id = t.author_id', 'left');
         ee()->db->where('t.topic_id', $id);
         ee()->db->where('t.board_id', $this->fetch_pref('board_id'));
         $query = ee()->db->get();
@@ -295,6 +295,8 @@ class Forum_Core extends Forum
                 if ($row[$val] == 0) {
                     $row[$val] = $this->max_chars;
                 }
+            } elseif ($val == 'screen_name' && $row[$val] === null) {
+                $row[$val] = '';
             }
 
             $this->topic_metadata[$id][$val] = $row[$val];
@@ -6602,17 +6604,20 @@ class Forum_Core extends Forum
         // Members can leave topics they can no longer see, but only see the
         // title of ones they can
         $content = lang('you_have_been_unsubscribed');
+        $can_view = $this->_can_view_topic($topic_id);
 
-        if ($this->_can_view_topic($topic_id)) {
+        if ($can_view) {
             $content .= '<br /><br /><b>' . $this->_convert_special_chars($query->row('title')) . '</b>';
         }
+
+        $redirect = $can_view ? $this->forum_path('/viewthread/' . $topic_id . '/') : $this->forum_path();
 
         $data = array('title' => lang('thank_you'),
             'heading' => lang('thank_you'),
             'content' => $content,
-            'redirect' => $this->forum_path('/viewthread/' . $topic_id . '/'),
+            'redirect' => $redirect,
             'rate' => 3,
-            'link' => array($this->forum_path('/viewthread/' . $topic_id . '/'), '')
+            'link' => array($redirect, '')
         );
 
         return ee()->output->show_message($data);
@@ -9782,6 +9787,21 @@ class Forum_Core extends Forum
 
         if ($meta[$topic_id]['forum_status'] == 'c' && ! $this->_permission('can_view_hidden', $perms)) {
             return false;
+        }
+
+        $parent_id = (int) $meta[$topic_id]['forum_parent'];
+
+        if ($parent_id > 0 && false !== ($cmeta = $this->_fetch_forum_metadata($parent_id))) {
+            $cperms = $cmeta[$parent_id]['forum_permissions'];
+            $cperms = empty($cperms) ? array() : unserialize(stripslashes($cperms));
+
+            if (! $this->_permission('can_view_forum', $cperms)) {
+                return false;
+            }
+
+            if ($cmeta[$parent_id]['forum_status'] == 'c' && ! $this->_permission('can_view_hidden', $cperms)) {
+                return false;
+            }
         }
 
         return true;
