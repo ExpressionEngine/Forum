@@ -242,16 +242,14 @@ class Forum extends Model
         $email_string = '';
 
         foreach ($this->Moderators as $moderator) {
-            if ($moderator->Member) {
-                $email_string .= ',' . $moderator->Member->email;
-            }
-
-            if ($moderator->Role) {
+            if ($moderator->mod_group_id != 0 && $moderator->Role) {
                 foreach ($moderator->Role->getAllMembersData('email') as $email) {
                     if (! empty($email)) {
                         $email_string .= ',' . $email;
                     }
                 }
+            } elseif ($moderator->mod_group_id == 0 && $moderator->Member) {
+                $email_string .= ',' . $moderator->Member->email;
             }
         }
 

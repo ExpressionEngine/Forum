@@ -801,9 +801,9 @@ class Forum_Core extends Forum
         // roles once. A member may be a moderator in their own name and through
         // several roles, each with different rights: every entry is kept
         if (! isset($this->current_moderator[$forum_id])) {
-            $role_ids = array_map('intval', $this->_member_role_ids($member_id));
+            $role_ids = array_filter(array_map('intval', $this->_member_role_ids($member_id)));
 
-            $who = 'mod_member_id = ' . (int) $member_id;
+            $who = '(mod_group_id = 0 AND mod_member_id = ' . (int) $member_id . ')';
 
             if (! empty($role_ids)) {
                 $who .= ' OR mod_group_id IN (' . implode(', ', $role_ids) . ')';
@@ -3137,7 +3137,7 @@ class Forum_Core extends Forum
             } else {
                 if ($mod_query->num_rows() > 0) {
                     foreach ($mod_query->result_array() as $mod) {
-                        if ($mod['mod_member_id'] == $row['author_id'] or
+                        if (($mod['mod_group_id'] == 0 && $mod['mod_member_id'] != 0 && $mod['mod_member_id'] == $row['author_id']) or
                             ($mod['mod_group_id'] != 0 && in_array($mod['mod_group_id'], $this->_member_role_ids($row['author_id'])))) {
                             $rank_class = 'rankModerator';
                             $rank_title = lang('moderator');

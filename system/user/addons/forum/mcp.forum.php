@@ -3665,6 +3665,8 @@ class Forum_mcp extends CP_Controller
         $validator->defineRule('validRole', function ($key, $value) use ($moderator) {
             if (ee('Model')->get('Role', $value)->count() == 1) {
                 $moderator->mod_group_id = $value;
+                $moderator->mod_member_id = 0;
+                $moderator->mod_member_name = '';
 
                 return true;
             }
@@ -3679,6 +3681,7 @@ class Forum_mcp extends CP_Controller
                 ->first();
 
             if ($member) {
+                $moderator->mod_group_id = 0;
                 $moderator->mod_member_id = $member->member_id;
                 $moderator->mod_member_name = $member->getMemberName();
 
