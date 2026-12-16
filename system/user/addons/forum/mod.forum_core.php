@@ -15,11 +15,18 @@
 class Forum_Core extends Forum
 {
     /**
-     * Results of HTTP authentication for feeds, by the roles allowed
+     * Whether HTTP Basic credentials have been checked for a feed request
      *
-     * @var array
+     * @var bool
      */
-    protected $feed_http_auth_cache = array();
+    protected $feed_http_auth_checked = false;
+
+    /**
+     * Member ID authenticated via HTTP Basic for a feed request, or null
+     *
+     * @var int|null
+     */
+    protected $feed_http_auth_member_id = null;
 
     /**
      * Whether a member is a forum administrator through a role, by member ID
@@ -1203,6 +1210,7 @@ class Forum_Core extends Forum
         }
 
         $ids = array();
+        $needs_http_auth = false;
 
         foreach ($forums as $forum_id => $row) {
             if ($requested !== false && ! in_array($forum_id, $requested)) {
@@ -1227,9 +1235,13 @@ class Forum_Core extends Forum
             }
 
             // Members who can't view the forum may still log in for its feed,
-            // if the forum allows it. A failed login stops with a 401.
+            // if the forum allows it.
             if (! $allowed && $row['forum_use_http_auth'] == 'y') {
                 $allowed = $this->_feed_http_authenticate($required);
+
+                if (! $allowed) {
+                    $needs_http_auth = true;
+                }
             }
 
             if ($allowed) {
@@ -1239,6 +1251,10 @@ class Forum_Core extends Forum
 
         // After all that, are there valid IDs?
         if (count($ids) == 0) {
+            if ($needs_http_auth) {
+                $this->http_authentication_basic();
+            }
+
             return $this->trigger_error('no_feed_specified');
         }
 
@@ -9763,45 +9779,128 @@ class Forum_Core extends Forum
     }
 
     /**
+     * Authenticate HTTP Basic credentials once per feed request
+     *
+     * @return int|null Authenticated member ID, or null if absent/invalid
+     */
+    protected function _feed_http_auth_member_id()
+    {
+        if ($this->feed_http_auth_checked) {
+            return $this->feed_http_auth_member_id;
+        }
+
+        $this->feed_http_auth_checked = true;
+
+        $user = null;
+        $pass = null;
+
+        if (isset($_SERVER['PHP_AUTH_USER'])) {
+            $user = $_SERVER['PHP_AUTH_USER'];
+        } elseif (isset($_ENV['REMOTE_USER'])) {
+            $user = $_ENV['REMOTE_USER'];
+        } elseif (@getenv('REMOTE_USER')) {
+            $user = getenv('REMOTE_USER');
+        } elseif (isset($_ENV['AUTH_USER'])) {
+            $user = $_ENV['AUTH_USER'];
+        } elseif (@getenv('AUTH_USER')) {
+            $user = getenv('AUTH_USER');
+        }
+
+        if (isset($_SERVER['PHP_AUTH_PW'])) {
+            $pass = $_SERVER['PHP_AUTH_PW'];
+        } elseif (isset($_ENV['REMOTE_PASSWORD'])) {
+            $pass = $_ENV['REMOTE_PASSWORD'];
+        } elseif (@getenv('REMOTE_PASSWORD')) {
+            $pass = getenv('REMOTE_PASSWORD');
+        } elseif (isset($_ENV['AUTH_PASSWORD'])) {
+            $pass = $_ENV['AUTH_PASSWORD'];
+        } elseif (@getenv('AUTH_PASSWORD')) {
+            $pass = getenv('AUTH_PASSWORD');
+        }
+
+        if (($user === null || $pass === null) || ($user === '' && $pass === '')) {
+            $header = null;
+
+            foreach (array('HTTP_AUTHORIZATION', 'Authorization') as $key) {
+                if (isset($_SERVER[$key]) && substr($_SERVER[$key], 0, 6) == 'Basic ') {
+                    $header = $_SERVER[$key];
+                    break;
+                } elseif (! empty($_ENV[$key]) && substr($_ENV[$key], 0, 6) == 'Basic ') {
+                    $header = $_ENV[$key];
+                    break;
+                } elseif (@getenv($key) && substr(getenv($key), 0, 6) == 'Basic ') {
+                    $header = getenv($key);
+                    break;
+                }
+            }
+
+            if ($header !== null) {
+                $decoded = base64_decode(substr($header, 6), true);
+
+                if ($decoded !== false && strpos($decoded, ':') !== false) {
+                    list($user, $pass) = explode(':', $decoded, 2);
+                }
+            }
+        }
+
+        if ($user === null || $pass === null || ($user === '' && $pass === '')) {
+            return null;
+        }
+
+        if (ee()->session->check_password_lockout($user) === true) {
+            return null;
+        }
+
+        ee()->load->library('auth');
+        $authed = ee()->auth->authenticate_username($user, $pass);
+
+        if ($authed === false) {
+            return null;
+        }
+
+        $member_id = (int) $authed->member('member_id');
+
+        if ($member_id <= 0 || $this->_is_banned_member($member_id)) {
+            return null;
+        }
+
+        return $this->feed_http_auth_member_id = $member_id;
+    }
+
+    /**
      * HTTP Basic authentication for a feed
      *
-     * The member must have, among all of their roles, one role in each of the
-     * required permission lists; different roles may meet different lists.
-     * Each list is checked with EE's own HTTP Basic login, which lets a member
-     * in when any one of their roles is allowed. Sends a 401 and exits if the
-     * login fails or a list isn't met.
+     * Authenticates the credentials once per request and checks board-admin
+     * access or effective roles against each required permission list.
      *
      * @param array $required Role lists, such as '|1|5|'
-     * @return bool TRUE when authenticated
+     * @return bool TRUE when authenticated and allowed
      */
     protected function _feed_http_authenticate($required)
     {
-        $all_roles = null;
+        $member_id = $this->_feed_http_auth_member_id();
+
+        if ($member_id === null) {
+            return false;
+        }
+
+        if ($this->_is_admin($member_id)) {
+            return true;
+        }
+
+        // Banned, Guests, and Pending roles cannot authenticate via HTTP Basic
+        $role_ids = array_diff($this->_member_role_ids($member_id), array(2, 3, 4));
+
+        if (empty($role_ids)) {
+            return false;
+        }
 
         foreach ($required as $permissions) {
             $allowed_roles = array_values(array_filter(explode('|', $permissions), 'strlen'));
-            sort($allowed_roles);
 
-            // The login is the same for every forum in the feed, so only check
-            // it once for each list
-            $key = implode('|', $allowed_roles);
-
-            if (isset($this->feed_http_auth_cache[$key])) {
-                continue;
+            if (empty(array_intersect($role_ids, $allowed_roles))) {
+                return false;
             }
-
-            // The auth library takes the roles that are NOT allowed
-            if ($all_roles === null) {
-                $all_roles = ee('Model')->get('Role')->all()->pluck('role_id');
-            }
-
-            $not_allowed = array_values(array_diff($all_roles, $allowed_roles));
-
-            ee()->load->library('auth');
-            $this->feed_http_auth_cache[$key] = ee()->auth->authenticate_http_basic(
-                $not_allowed,
-                $this->realm
-            );
         }
 
         return true;
