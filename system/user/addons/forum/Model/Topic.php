@@ -161,8 +161,8 @@ class Topic extends Model
 
     public static function onBeforeBulkDelete($delete_ids)
     {
-        $posts = ee('Model')->get('forum:Post', $delete_ids)->all();
-        self::$_forum_ids = array_unique($posts->pluck('forum_id'));
+        $topics = ee('Model')->get('forum:Topic', $delete_ids)->all();
+        self::$_forum_ids = array_unique($topics->pluck('forum_id'));
     }
 
     public static function onAfterBulkDelete($delete_ids)

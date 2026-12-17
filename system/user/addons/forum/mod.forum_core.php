@@ -15,11 +15,18 @@
 class Forum_Core extends Forum
 {
     /**
-     * Results of HTTP authentication for feeds, by the roles allowed
+     * Whether HTTP Basic credentials have been checked for a feed request
      *
-     * @var array
+     * @var bool
      */
-    protected $feed_http_auth_cache = array();
+    protected $feed_http_auth_checked = false;
+
+    /**
+     * Member ID authenticated via HTTP Basic for a feed request, or null
+     *
+     * @var int|null
+     */
+    protected $feed_http_auth_member_id = null;
 
     /**
      * Whether a member is a forum administrator through a role, by member ID
@@ -270,9 +277,9 @@ class Forum_Core extends Forum
 								t.author_id, t.status, t.sticky, t.announcement, t.title, t.body,
 								t.topic_id, t.topic_date, m.screen_name');
 
-        ee()->db->from(array('forums f', 'forum_topics t', 'members m'));
-        ee()->db->where('f.forum_id', 't.forum_id', false);
-        ee()->db->where('t.author_id', 'm.member_id', false);
+        ee()->db->from('forum_topics t');
+        ee()->db->join('forums f', 'f.forum_id = t.forum_id');
+        ee()->db->join('members m', 'm.member_id = t.author_id', 'left');
         ee()->db->where('t.topic_id', $id);
         ee()->db->where('t.board_id', $this->fetch_pref('board_id'));
         $query = ee()->db->get();
@@ -288,6 +295,8 @@ class Forum_Core extends Forum
                 if ($row[$val] == 0) {
                     $row[$val] = $this->max_chars;
                 }
+            } elseif ($val == 'screen_name' && $row[$val] === null) {
+                $row[$val] = '';
             }
 
             $this->topic_metadata[$id][$val] = $row[$val];
@@ -556,8 +565,25 @@ class Forum_Core extends Forum
             }
         }
 
-        // Unserialize the permissions
-        $perms = unserialize(stripslashes($meta[$this->current_id]['forum_permissions']));
+        // Unserialize the permissions. For board-wide announcements opened from
+        // another forum, check the viewing forum's permissions instead of the
+        // source forum's so readers can open announcements linked there.
+        $perm_meta = $meta[$this->current_id];
+
+        if ($this->current_request == 'viewannounce'
+            && $perm_meta['announcement'] == 'a'
+            && is_numeric($this->announce_id)
+            && (int) $this->announce_id > 0
+        ) {
+            $ann_forum_id = (int) $this->announce_id;
+            $ann_meta = $this->_fetch_forum_metadata($ann_forum_id);
+
+            if ($ann_meta !== false && $ann_meta[$ann_forum_id]['forum_is_cat'] == 'n') {
+                $perm_meta = $ann_meta[$ann_forum_id];
+            }
+        }
+
+        $perms = unserialize(stripslashes($perm_meta['forum_permissions']));
 
         // Can the forum be viewed?
         if (! $this->_permission('can_view_forum', $perms)) {
@@ -566,7 +592,7 @@ class Forum_Core extends Forum
 
         // Can hidden forum be viewed?
         // c = hidden
-        if (! $this->_permission('can_view_hidden', $perms) and $meta[$this->current_id]['forum_status'] == 'c') {
+        if (! $this->_permission('can_view_hidden', $perms) and $perm_meta['forum_status'] == 'c') {
             return $this->trigger_error('can_not_view_forum');
         }
 
@@ -640,7 +666,9 @@ class Forum_Core extends Forum
         }
 
         $admin_role = ee('Model')->get('Role', 1)->first();
-        $this->admin_members = array_merge($this->admin_members, $admin_role->Members->pluck('member_id'));
+        if ($admin_role) {
+            $this->admin_members = array_merge($this->admin_members, $admin_role->getAllMembersData('member_id'));
+        }
 
         $query = ee()->db->select('admin_group_id, admin_member_id')
             ->get_where(
@@ -676,7 +704,7 @@ class Forum_Core extends Forum
         if ($member_id == 0) {
             $member_id = ee()->session->userdata('member_id');
 
-            if ($member_id == 0) {
+            if ($member_id == 0 || $this->_is_banned_member($member_id)) {
                 return false;
             }
 
@@ -685,12 +713,16 @@ class Forum_Core extends Forum
             }
         }
 
+        if ((is_array($group_id) && in_array(2, $group_id)) || (! is_array($group_id) && $group_id == 2)) {
+            return false;
+        }
+
         if (! $this->_fetch_administrators()) {
             return false;
         }
 
         if (in_array($member_id, $this->admin_members)) {
-            return true;
+            return ! $this->_is_banned_member($member_id);
         }
 
         if (is_array($group_id)) {
@@ -708,8 +740,14 @@ class Forum_Core extends Forum
         // we need to look it up
 
         if ($member_id != 0 and $group_id == 0) {
-            if ($member_id == ee()->session->userdata('member_id') && ee('Permission')->isSuperAdmin()) {
-                return true;
+            if ($member_id == ee()->session->userdata('member_id')) {
+                if ($this->_is_banned_member($member_id)) {
+                    return false;
+                }
+
+                if (ee('Permission')->isSuperAdmin()) {
+                    return true;
+                }
             }
 
             // Super admins are already in admin_members, so only the board's
@@ -721,13 +759,37 @@ class Forum_Core extends Forum
             if (! isset($this->member_admin_cache[$member_id])) {
                 $role_ids = $this->_member_role_ids($member_id);
 
-                $this->member_admin_cache[$member_id] = (count(array_intersect($role_ids, $this->admin_groups)) > 0 || in_array(1, $role_ids));
+                $this->member_admin_cache[$member_id] = ! in_array(2, $role_ids)
+                    && (count(array_intersect($role_ids, $this->admin_groups)) > 0 || in_array(1, $role_ids));
             }
 
             return $this->member_admin_cache[$member_id];
         }
 
         return false;
+    }
+
+    /**
+     * Check whether a member has the Banned role (primary, secondary, or via role group)
+     *
+     * @param int $member_id Member ID (0 for current session member)
+     * @return bool
+     */
+    protected function _is_banned_member($member_id = 0)
+    {
+        if ($member_id == 0) {
+            $member_id = ee()->session->userdata('member_id');
+        }
+
+        if ($member_id == 0) {
+            return false;
+        }
+
+        if ($member_id == ee()->session->userdata('member_id') && ee()->session->userdata('role_id') == 2) {
+            return true;
+        }
+
+        return in_array(2, $this->_member_role_ids($member_id));
     }
 
     /**
@@ -739,11 +801,20 @@ class Forum_Core extends Forum
      */
     protected function _member_role_ids($member_id)
     {
+        $member_id = (int) $member_id;
+
+        if ($member_id <= 0) {
+            return array();
+        }
+
         if (! isset($this->member_role_cache[$member_id])) {
             if ($member_id == ee()->session->userdata('member_id')) {
                 $member = ee()->session->getMember();
             } else {
-                $member = ee('Model')->get('Member', $member_id)->with('PrimaryRole', 'Roles', 'RoleGroups')->all()->first();
+                $member = ee('Model')->get('Member', $member_id)
+                    ->with('PrimaryRole', 'Roles', array('RoleGroups' => 'Roles'))
+                    ->all()
+                    ->first();
             }
 
             $this->member_role_cache[$member_id] = $member ? $member->getAllRoles()->pluck('role_id') : array();
@@ -753,10 +824,65 @@ class Forum_Core extends Forum
     }
 
     /**
+     * Bulk-load role IDs for a list of post rows to avoid per-author queries
+     *
+     * @param array $rows Post rows containing author_id and role_id
+     * @return void
+     */
+    protected function _preload_member_role_ids(array $rows)
+    {
+        $member_ids = array();
+
+        foreach ($rows as $row) {
+            $author_id = (int) ($row['author_id'] ?? 0);
+
+            if ($author_id <= 0 || isset($this->member_role_cache[$author_id])) {
+                continue;
+            }
+
+            $primary_role_id = (int) ($row['role_id'] ?? 0);
+            $this->member_role_cache[$author_id] = ($primary_role_id > 0) ? array($primary_role_id) : array();
+            $member_ids[$author_id] = $author_id;
+        }
+
+        if (empty($member_ids)) {
+            return;
+        }
+
+        $ids = array_values($member_ids);
+
+        $roles_query = ee()->db->select('member_id, role_id')
+            ->where_in('member_id', $ids)
+            ->get('members_roles');
+
+        foreach ($roles_query->result_array() as $row) {
+            $this->member_role_cache[(int) $row['member_id']][] = (int) $row['role_id'];
+        }
+
+        $groups_query = ee()->db->select('mrg.member_id, rrg.role_id')
+            ->from('members_role_groups mrg')
+            ->join('roles_role_groups rrg', 'rrg.group_id = mrg.group_id')
+            ->where_in('mrg.member_id', $ids)
+            ->get();
+
+        foreach ($groups_query->result_array() as $row) {
+            $this->member_role_cache[(int) $row['member_id']][] = (int) $row['role_id'];
+        }
+
+        foreach ($ids as $id) {
+            $this->member_role_cache[$id] = array_values(array_unique($this->member_role_cache[$id]));
+        }
+    }
+
+    /**
      * Fetch permission
      */
     public function _permission($item, $permission_array)
     {
+        if ($this->_is_banned_member()) {
+            return false;
+        }
+
         if ($this->_is_admin()) {
             return true;
         }
@@ -765,7 +891,19 @@ class Forum_Core extends Forum
             return false;
         }
 
-        foreach (explode('|', $permission_array[$item]) as $role_id) {
+        $allowed_roles = array_values(array_filter(explode('|', $permission_array[$item]), 'strlen'));
+
+        if (empty($allowed_roles)) {
+            return false;
+        }
+
+        $member_id = ee()->session->userdata('member_id');
+
+        if ($member_id != 0) {
+            return count(array_intersect($this->_member_role_ids($member_id), $allowed_roles)) > 0;
+        }
+
+        foreach ($allowed_roles as $role_id) {
             if (ee('Permission')->hasRole($role_id)) {
                 return true;
             }
@@ -783,7 +921,7 @@ class Forum_Core extends Forum
     {
         $member_id = ee()->session->userdata('member_id');
 
-        if ($member_id == 0) {
+        if ($member_id == 0 || $this->_is_banned_member($member_id)) {
             return false;
         }
 
@@ -795,13 +933,15 @@ class Forum_Core extends Forum
             return false;
         }
 
+        $forum_id = (int) $forum_id;
+
         // Fetch the forum's moderator entries for this member and all of their
         // roles once. A member may be a moderator in their own name and through
         // several roles, each with different rights: every entry is kept
         if (! isset($this->current_moderator[$forum_id])) {
-            $role_ids = array_map('intval', $this->_member_role_ids($member_id));
+            $role_ids = array_filter(array_map('intval', $this->_member_role_ids($member_id)));
 
-            $who = 'mod_member_id = ' . (int) $member_id;
+            $who = '(mod_group_id = 0 AND mod_member_id = ' . (int) $member_id . ')';
 
             if (! empty($role_ids)) {
                 $who .= ' OR mod_group_id IN (' . implode(', ', $role_ids) . ')';
@@ -1101,6 +1241,7 @@ class Forum_Core extends Forum
         }
 
         $ids = array();
+        $needs_http_auth = false;
 
         foreach ($forums as $forum_id => $row) {
             if ($requested !== false && ! in_array($forum_id, $requested)) {
@@ -1125,9 +1266,13 @@ class Forum_Core extends Forum
             }
 
             // Members who can't view the forum may still log in for its feed,
-            // if the forum allows it. A failed login stops with a 401.
+            // if the forum allows it.
             if (! $allowed && $row['forum_use_http_auth'] == 'y') {
                 $allowed = $this->_feed_http_authenticate($required);
+
+                if (! $allowed) {
+                    $needs_http_auth = true;
+                }
             }
 
             if ($allowed) {
@@ -1137,6 +1282,10 @@ class Forum_Core extends Forum
 
         // After all that, are there valid IDs?
         if (count($ids) == 0) {
+            if ($needs_http_auth) {
+                $this->http_authentication_basic();
+            }
+
             return $this->trigger_error('no_feed_specified');
         }
 
@@ -3047,6 +3196,24 @@ class Forum_Core extends Forum
             $switches = explode('|', $smatch['2']);
         }
 
+        $has_role_mods = false;
+
+        if ($mod_query->num_rows() > 0) {
+            foreach ($mod_query->result_array() as $mod) {
+                if ($mod['mod_group_id'] != 0) {
+                    $has_role_mods = true;
+
+                    break;
+                }
+            }
+        }
+
+        $this->_fetch_administrators();
+
+        if ($has_role_mods || ! empty($this->admin_groups)) {
+            $this->_preload_member_role_ids($query->result_array());
+        }
+
         foreach ($query->result_array() as $row) {
             $temp = $template;
             $rank_title = '';
@@ -3135,7 +3302,7 @@ class Forum_Core extends Forum
             } else {
                 if ($mod_query->num_rows() > 0) {
                     foreach ($mod_query->result_array() as $mod) {
-                        if ($mod['mod_member_id'] == $row['author_id'] or
+                        if (($mod['mod_group_id'] == 0 && $mod['mod_member_id'] != 0 && $mod['mod_member_id'] == $row['author_id']) or
                             ($mod['mod_group_id'] != 0 && in_array($mod['mod_group_id'], $this->_member_role_ids($row['author_id'])))) {
                             $rank_class = 'rankModerator';
                             $rank_title = lang('moderator');
@@ -3863,6 +4030,10 @@ class Forum_Core extends Forum
                 return $this->trigger_error('not_authorized');
             }
 
+            if ($this->_is_super_admin_post($meta[$this->current_id]['author_id'])) {
+                return $this->trigger_error('not_authorized');
+            }
+
             // Load the form helper
             ee()->load->helper(array('security', 'form'));
 
@@ -3902,6 +4073,10 @@ class Forum_Core extends Forum
             // If the user performing the edit is not the orginal author we'll verify that they have the proper permissions
 
             if ($meta[$this->current_id]['author_id'] != ee()->session->userdata('member_id') and ! $this->_mod_permission('can_edit', $meta[$this->current_id]['forum_id'])) {
+                return $this->trigger_error('not_authorized');
+            }
+
+            if ($this->_is_super_admin_post($meta[$this->current_id]['author_id'])) {
                 return $this->trigger_error('not_authorized');
             }
 
@@ -4413,7 +4588,9 @@ class Forum_Core extends Forum
      */
     public function fetch_superadmins()
     {
-        return ee('Model')->get('Role', 1)->first()->Members->pluck('member_id');
+        $admin_role = ee('Model')->get('Role', 1)->first();
+
+        return $admin_role ? $admin_role->getAllMembersData('member_id') : array();
     }
 
     /**
@@ -5739,7 +5916,13 @@ class Forum_Core extends Forum
 
         // Vote counts can only be set by moderators
         $topic_id = (int) $topic_id;
-        $forum_id = ee()->db->select('forum_id')->where('topic_id', $topic_id)->get('forum_topics')->row('forum_id');
+        $topic_query = ee()->db->select('forum_id')->where('topic_id', $topic_id)->get('forum_topics');
+
+        if ($topic_query->num_rows() === 0) {
+            return;
+        }
+
+        $forum_id = (int) $topic_query->row('forum_id');
         $can_edit_votes = $this->_mod_permission('can_edit', $forum_id);
 
         // Only moderators who can edit may change an existing poll
@@ -6421,17 +6604,20 @@ class Forum_Core extends Forum
         // Members can leave topics they can no longer see, but only see the
         // title of ones they can
         $content = lang('you_have_been_unsubscribed');
+        $can_view = $this->_can_view_topic($topic_id);
 
-        if ($this->_can_view_topic($topic_id)) {
+        if ($can_view) {
             $content .= '<br /><br /><b>' . $this->_convert_special_chars($query->row('title')) . '</b>';
         }
+
+        $redirect = $can_view ? $this->forum_path('/viewthread/' . $topic_id . '/') : $this->forum_path();
 
         $data = array('title' => lang('thank_you'),
             'heading' => lang('thank_you'),
             'content' => $content,
-            'redirect' => $this->forum_path('/viewthread/' . $topic_id . '/'),
+            'redirect' => $redirect,
             'rate' => 3,
-            'link' => array($this->forum_path('/viewthread/' . $topic_id . '/'), '')
+            'link' => array($redirect, '')
         );
 
         return ee()->output->show_message($data);
@@ -6515,13 +6701,16 @@ class Forum_Core extends Forum
         $this->form_actions['forum:do_merge']['forum_path'] = $this->forum_path();
         $this->form_actions['forum:do_merge']['topic_id'] = $topic_id;
 
-        ee()->load->helper('form');
-
         // Build the message
         $str = $this->var_swap(
             $this->load_element('merge_interface'),
             array(
-                'title' => $this->convert_forum_tags(ee()->functions->encode_ee_tags(form_prep($title), true))
+                'title' => $this->convert_forum_tags(
+                    ee()->functions->encode_ee_tags(
+                        htmlspecialchars((string) $title, ENT_QUOTES, 'UTF-8', false),
+                        true
+                    )
+                )
             )
         );
 
@@ -7088,8 +7277,9 @@ class Forum_Core extends Forum
         $addresses = array();
 
         $forum = ee('Model')->get('forum:Forum', $forum_id)->first();
-        $addresses = explode(',', $forum->getModeratorEmailString());
-        $addresses = array_unique($addresses);
+        $addresses = $forum
+            ? array_unique(array_filter(array_map('trim', explode(',', $forum->getModeratorEmailString()))))
+            : array();
 
         // Send the notifications
 
@@ -9599,6 +9789,21 @@ class Forum_Core extends Forum
             return false;
         }
 
+        $parent_id = (int) $meta[$topic_id]['forum_parent'];
+
+        if ($parent_id > 0 && false !== ($cmeta = $this->_fetch_forum_metadata($parent_id))) {
+            $cperms = $cmeta[$parent_id]['forum_permissions'];
+            $cperms = empty($cperms) ? array() : unserialize(stripslashes($cperms));
+
+            if (! $this->_permission('can_view_forum', $cperms)) {
+                return false;
+            }
+
+            if ($cmeta[$parent_id]['forum_status'] == 'c' && ! $this->_permission('can_view_hidden', $cperms)) {
+                return false;
+            }
+        }
+
         return true;
     }
 
@@ -9634,45 +9839,128 @@ class Forum_Core extends Forum
     }
 
     /**
+     * Authenticate HTTP Basic credentials once per feed request
+     *
+     * @return int|null Authenticated member ID, or null if absent/invalid
+     */
+    protected function _feed_http_auth_member_id()
+    {
+        if ($this->feed_http_auth_checked) {
+            return $this->feed_http_auth_member_id;
+        }
+
+        $this->feed_http_auth_checked = true;
+
+        $user = null;
+        $pass = null;
+
+        if (isset($_SERVER['PHP_AUTH_USER'])) {
+            $user = $_SERVER['PHP_AUTH_USER'];
+        } elseif (isset($_ENV['REMOTE_USER'])) {
+            $user = $_ENV['REMOTE_USER'];
+        } elseif (@getenv('REMOTE_USER')) {
+            $user = getenv('REMOTE_USER');
+        } elseif (isset($_ENV['AUTH_USER'])) {
+            $user = $_ENV['AUTH_USER'];
+        } elseif (@getenv('AUTH_USER')) {
+            $user = getenv('AUTH_USER');
+        }
+
+        if (isset($_SERVER['PHP_AUTH_PW'])) {
+            $pass = $_SERVER['PHP_AUTH_PW'];
+        } elseif (isset($_ENV['REMOTE_PASSWORD'])) {
+            $pass = $_ENV['REMOTE_PASSWORD'];
+        } elseif (@getenv('REMOTE_PASSWORD')) {
+            $pass = getenv('REMOTE_PASSWORD');
+        } elseif (isset($_ENV['AUTH_PASSWORD'])) {
+            $pass = $_ENV['AUTH_PASSWORD'];
+        } elseif (@getenv('AUTH_PASSWORD')) {
+            $pass = getenv('AUTH_PASSWORD');
+        }
+
+        if (($user === null || $pass === null) || ($user === '' && $pass === '')) {
+            $header = null;
+
+            foreach (array('HTTP_AUTHORIZATION', 'Authorization') as $key) {
+                if (isset($_SERVER[$key]) && substr($_SERVER[$key], 0, 6) == 'Basic ') {
+                    $header = $_SERVER[$key];
+                    break;
+                } elseif (! empty($_ENV[$key]) && substr($_ENV[$key], 0, 6) == 'Basic ') {
+                    $header = $_ENV[$key];
+                    break;
+                } elseif (@getenv($key) && substr(getenv($key), 0, 6) == 'Basic ') {
+                    $header = getenv($key);
+                    break;
+                }
+            }
+
+            if ($header !== null) {
+                $decoded = base64_decode(substr($header, 6), true);
+
+                if ($decoded !== false && strpos($decoded, ':') !== false) {
+                    list($user, $pass) = explode(':', $decoded, 2);
+                }
+            }
+        }
+
+        if ($user === null || $pass === null || ($user === '' && $pass === '')) {
+            return null;
+        }
+
+        if (ee()->session->check_password_lockout($user) === true) {
+            return null;
+        }
+
+        ee()->load->library('auth');
+        $authed = ee()->auth->authenticate_username($user, $pass);
+
+        if ($authed === false) {
+            return null;
+        }
+
+        $member_id = (int) $authed->member('member_id');
+
+        if ($member_id <= 0 || $this->_is_banned_member($member_id)) {
+            return null;
+        }
+
+        return $this->feed_http_auth_member_id = $member_id;
+    }
+
+    /**
      * HTTP Basic authentication for a feed
      *
-     * The member must have, among all of their roles, one role in each of the
-     * required permission lists; different roles may meet different lists.
-     * Each list is checked with EE's own HTTP Basic login, which lets a member
-     * in when any one of their roles is allowed. Sends a 401 and exits if the
-     * login fails or a list isn't met.
+     * Authenticates the credentials once per request and checks board-admin
+     * access or effective roles against each required permission list.
      *
      * @param array $required Role lists, such as '|1|5|'
-     * @return bool TRUE when authenticated
+     * @return bool TRUE when authenticated and allowed
      */
     protected function _feed_http_authenticate($required)
     {
-        $all_roles = null;
+        $member_id = $this->_feed_http_auth_member_id();
+
+        if ($member_id === null) {
+            return false;
+        }
+
+        if ($this->_is_admin($member_id)) {
+            return true;
+        }
+
+        // Banned, Guests, and Pending roles cannot authenticate via HTTP Basic
+        $role_ids = array_diff($this->_member_role_ids($member_id), array(2, 3, 4));
+
+        if (empty($role_ids)) {
+            return false;
+        }
 
         foreach ($required as $permissions) {
             $allowed_roles = array_values(array_filter(explode('|', $permissions), 'strlen'));
-            sort($allowed_roles);
 
-            // The login is the same for every forum in the feed, so only check
-            // it once for each list
-            $key = implode('|', $allowed_roles);
-
-            if (isset($this->feed_http_auth_cache[$key])) {
-                continue;
+            if (empty(array_intersect($role_ids, $allowed_roles))) {
+                return false;
             }
-
-            // The auth library takes the roles that are NOT allowed
-            if ($all_roles === null) {
-                $all_roles = ee('Model')->get('Role')->all()->pluck('role_id');
-            }
-
-            $not_allowed = array_values(array_diff($all_roles, $allowed_roles));
-
-            ee()->load->library('auth');
-            $this->feed_http_auth_cache[$key] = ee()->auth->authenticate_http_basic(
-                $not_allowed,
-                $this->realm
-            );
         }
 
         return true;
